@@ -6,7 +6,7 @@ from beartype import beartype
 from jaxtyping import Float, Int, jaxtyped
 
 from mlcast.models.diffusion.conditioner import ConditionerNet
-from mlcast.models.diffusion.denoiser import DenoiserUNet
+from mlcast.models.diffusion.denoiser import BaseDenoiser
 from mlcast.models.diffusion.scheduler import DiffusionScheduler, extract_schedule_value
 
 
@@ -47,9 +47,10 @@ class LatentDiffusionNet(nn.Module):
       forecast timesteps is left to the denoiser. The features are the
       denoiser's only view of the past, so they are what makes the generated
       sample a forecast for this particular input history.
-    - ``denoiser`` predicts the noise in a noised forecast latent, given the
-      diffusion step index and the conditioning context (which it resizes
-      along time to the forecast length if they differ).
+    - ``denoiser`` (any :class:`BaseDenoiser`, ``DenoiserUNet`` by default in
+      the config) predicts the noise in a noised forecast latent, given the
+      diffusion step index and the conditioning context (``DenoiserUNet``
+      resizes the context along time to the forecast length if they differ).
 
     Training (see ``LatentSpaceForecastingTaskModule``): pick a random
     diffusion step index per sample, noise the clean target latents to that
@@ -68,15 +69,16 @@ class LatentDiffusionNet(nn.Module):
         Network that builds context from input-history latents. It must accept
         ``Float[Tensor, "batch latent_channels input_steps height width"]`` and
         return ``Float[Tensor, "batch condition_channels input_steps height width"]``.
-    denoiser : DenoiserUNet
-        Network that predicts noise from noised target latents. It must accept
-        ``noisy`` with shape
+    denoiser : BaseDenoiser
+        Network that predicts noise from noised target latents, e.g.
+        ``DenoiserUNet``. Its ``forward(noisy, diffusion_step_index, context)``
+        takes ``noisy`` with shape
         ``Float[Tensor, "batch latent_channels forecast_steps height width"]``,
         ``diffusion_step_index`` with shape ``Int[Tensor, "batch"]``, and
         ``context`` with shape
-        ``Float[Tensor, "batch condition_channels input_steps height width"]``;
-        it must return
-        ``Float[Tensor, "batch latent_channels forecast_steps height width"]``.
+        ``Float[Tensor, "batch condition_channels input_steps height width"]``,
+        and returns the predicted noise with the shape of ``noisy``; see
+        :class:`BaseDenoiser` for the full contract.
     scheduler : DiffusionScheduler
         Diffusion noise scheduler. Calling ``scheduler.buffers(device, dtype)``
         must return one-dimensional tensors of length
@@ -86,7 +88,7 @@ class LatentDiffusionNet(nn.Module):
         tensors shaped ``(batch, latent_channels, forecast_steps, height, width)``.
     """
 
-    def __init__(self, conditioner: ConditionerNet, denoiser: DenoiserUNet, scheduler: DiffusionScheduler) -> None:
+    def __init__(self, conditioner: ConditionerNet, denoiser: BaseDenoiser, scheduler: DiffusionScheduler) -> None:
         super().__init__()
         # Stored as attributes so they are registered as submodules (trained, saved, moved to device).
         self.conditioner = conditioner

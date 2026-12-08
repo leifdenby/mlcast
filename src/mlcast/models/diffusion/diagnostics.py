@@ -13,11 +13,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
-import torch.nn as nn
 from beartype import beartype
 from jaxtyping import Float, Int, jaxtyped
 
 from mlcast.models.diffusion.conditioner import ConditionerNet
+from mlcast.models.diffusion.denoiser import BaseDenoiser
 from mlcast.models.diffusion.net import LatentDiffusionNet
 from mlcast.models.diffusion.sampler import BaseDiffusionSampler, DDIMSampler
 from mlcast.models.diffusion.scheduler import BetaSchedule, DiffusionScheduler, extract_schedule_value
@@ -26,8 +26,10 @@ if TYPE_CHECKING:
     from matplotlib.figure import Figure
 
 
-class OracleDenoiser(nn.Module):
+class OracleDenoiser(BaseDenoiser):
     """Denoiser that knows the clean target and returns the exact added noise.
+
+    A :class:`BaseDenoiser` that ignores the conditioning context.
 
     Given a noisy latent ``x_k`` at diffusion step ``k`` and the clean latent
     ``x_0`` it was made from, the noise follows from the forward process
@@ -116,8 +118,10 @@ def build_oracle_diffusion_net(
     )
 
 
-class GaussianOptimalDenoiser(nn.Module):
+class GaussianOptimalDenoiser(BaseDenoiser):
     """Closed-form optimal noise predictor for data that is ``N(mu, sigma^2)`` per element.
+
+    A :class:`BaseDenoiser` that ignores the conditioning context.
 
     If every element of the clean latent is independently ``N(mu, sigma^2)``,
     the noisy latent at diffusion step ``k``,

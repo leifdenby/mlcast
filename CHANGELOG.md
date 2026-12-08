@@ -39,6 +39,10 @@ base config on the CLI. It has breaking changes; see [UPGRADING.md](UPGRADING.md
   diffusers), overridable in the `latent_diffusion_experiment` config as
   `stage2.pl_module.diffusion_net.scheduler.beta_schedule`.
   [\#16](https://github.com/mlcast-community/mlcast/pull/16), @leifdenby
+- A `BaseDenoiser` interface (`forward(noisy, diffusion_step_index, context)`, predicting the added noise) for the
+  denoiser of `LatentDiffusionNet`, so that architectures other than `DenoiserUNet` (e.g. transformers or
+  `diffusers` adapters) can be plugged in; `DenoiserUNet` is one implementation.
+  [\#16](https://github.com/mlcast-community/mlcast/pull/16), @leifdenby
 
 ### Changed
 

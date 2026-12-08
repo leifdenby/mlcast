@@ -1,12 +1,70 @@
-"""Diffusion-step-aware denoising network for latent diffusion."""
+"""Denoiser interface and diffusion-step-aware denoising networks for latent diffusion."""
 
 import math
+from abc import ABC, abstractmethod
 
 import torch
 import torch.nn as nn
 from beartype import beartype
 from jaxtyping import Float, Int, jaxtyped
 from loguru import logger
+
+
+class BaseDenoiser(nn.Module, ABC):
+    """Interface for the noise-predicting network of a latent diffusion model.
+
+    A denoiser is the part of :class:`LatentDiffusionNet` that is trained: given
+    a forecast latent noised to some diffusion step and the conditioning context
+    built from the input history, it predicts the Gaussian noise that was added
+    (the ``eps`` parameterisation). The training loss, ``q_sample`` and the
+    samplers all assume this, so every implementation must predict noise, not
+    the clean latent or a velocity.
+
+    Any architecture (a U-Net such as :class:`DenoiserUNet`, a transformer, an
+    adapter around a ``diffusers`` model, or a closed-form denoiser used in
+    tests) can be used by subclassing this class and implementing
+    :meth:`forward`. Implementations should decorate ``forward`` with
+    ``@jaxtyped(typechecker=beartype)`` and the shapes below, since the
+    decorator on this abstract method is not inherited.
+
+    The contract of :meth:`forward`:
+
+    - ``noisy`` and the returned noise have the same shape, ``(batch,
+      latent_channels, forecast_steps, height, width)``.
+    - ``diffusion_step_index`` holds one integer index into the noise schedule
+      per batch item, in ``[0, n_diffusion_steps)``; it is not a physical time.
+    - ``context`` has the same batch size and spatial size as ``noisy``, but
+      its own channel count (``condition_channels``) and number of time steps
+      (``input_steps``, the length of the input history), which in general
+      differs from ``forecast_steps``. How the context is related to the
+      forecast steps is up to the implementation (``DenoiserUNet`` resizes it
+      along time); an implementation may also ignore it, as the oracle
+      denoisers in :mod:`mlcast.models.diffusion.diagnostics` do.
+    """
+
+    @abstractmethod
+    def forward(
+        self,
+        noisy: Float[torch.Tensor, "batch latent_channels forecast_steps height width"],
+        diffusion_step_index: Int[torch.Tensor, " batch"],
+        context: Float[torch.Tensor, "batch condition_channels input_steps height width"],
+    ) -> Float[torch.Tensor, "batch latent_channels forecast_steps height width"]:
+        """Predict the noise in a noised forecast latent.
+
+        Parameters
+        ----------
+        noisy : Float[torch.Tensor, "batch latent_channels forecast_steps height width"]
+            Forecast latent noised to ``diffusion_step_index``.
+        diffusion_step_index : Int[torch.Tensor, "batch"]
+            Index into the diffusion schedule for each sample.
+        context : Float[torch.Tensor, "batch condition_channels input_steps height width"]
+            Conditioning context built by the conditioner from the input-history latents.
+
+        Returns
+        -------
+        Float[torch.Tensor, "batch latent_channels forecast_steps height width"]
+            Predicted noise, with the same shape as ``noisy``.
+        """
 
 
 class DiffusionStepEmbedding(nn.Module):
@@ -169,8 +227,10 @@ class _SpatialUpsample(nn.Module):
         return self.op(x)
 
 
-class DenoiserUNet(nn.Module):
+class DenoiserUNet(BaseDenoiser):
     """Compact diffusion-step-aware U-Net denoiser for latent tensors.
+
+    One implementation of :class:`BaseDenoiser`.
 
     This is a real U-Net-style architecture: it builds a spatial downsampling
     path, applies a bottleneck at the lowest spatial resolution, upsamples back
