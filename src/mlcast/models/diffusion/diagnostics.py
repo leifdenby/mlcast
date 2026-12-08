@@ -20,7 +20,7 @@ from jaxtyping import Float, Int, jaxtyped
 from mlcast.models.diffusion.conditioner import ConditionerNet
 from mlcast.models.diffusion.net import LatentDiffusionNet
 from mlcast.models.diffusion.sampler import BaseDiffusionSampler, DDIMSampler
-from mlcast.models.diffusion.scheduler import DiffusionScheduler, extract_schedule_value
+from mlcast.models.diffusion.scheduler import BetaSchedule, DiffusionScheduler, extract_schedule_value
 
 if TYPE_CHECKING:
     from matplotlib.figure import Figure
@@ -86,6 +86,7 @@ class OracleDenoiser(nn.Module):
 def build_oracle_diffusion_net(
     clean_latent: Float[torch.Tensor, "batch latent_channels forecast_steps height width"],
     n_diffusion_steps: int,
+    beta_schedule: BetaSchedule = "linear",
 ) -> LatentDiffusionNet:
     """Build a ``LatentDiffusionNet`` whose denoiser is an ``OracleDenoiser``.
 
@@ -98,13 +99,15 @@ def build_oracle_diffusion_net(
         The clean latent the oracle denoises towards.
     n_diffusion_steps : int
         Number of diffusion steps in the noise schedule.
+    beta_schedule : {"linear", "scaled_linear"}, optional
+        Beta schedule type, see :class:`DiffusionScheduler`. Default is ``"linear"``.
 
     Returns
     -------
     LatentDiffusionNet
         Diffusion network with an oracle denoiser.
     """
-    scheduler = DiffusionScheduler(n_diffusion_steps=n_diffusion_steps)
+    scheduler = DiffusionScheduler(n_diffusion_steps=n_diffusion_steps, beta_schedule=beta_schedule)
     conditioner = ConditionerNet(latent_channels=clean_latent.shape[1], hidden_channels=4, num_blocks=1)
     return LatentDiffusionNet(
         conditioner=conditioner,
