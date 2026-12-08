@@ -21,7 +21,7 @@ check can be inspected by eye:
   `q_sample` and the reverse step).
   *Plot:* animation of the reverse chain from pure noise to the clean latent, next to the target;
   error vs diffusion step.
-- [ ] **0.1.2 Analytic Gaussian:** with data ~ N(mu, sigma^2) and the closed-form optimal noise
+- [x] **0.1.2 Analytic Gaussian:** with data ~ N(mu, sigma^2) and the closed-form optimal noise
   predictor, samples have mean mu and variance sigma^2 (checks the stochastic part of sampling).
   *Plot:* histogram of the samples against the target density; sample mean and variance vs
   diffusion step.

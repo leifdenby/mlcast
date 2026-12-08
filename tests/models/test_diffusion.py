@@ -12,13 +12,20 @@ from mlcast.models.diffusion import (
     LatentDiffusionNet,
 )
 from mlcast.models.diffusion.diagnostics import (
+    build_gaussian_optimal_diffusion_net,
     build_moving_blob_latent,
     build_oracle_diffusion_net,
+    compute_gaussian_ddim_chain_moments,
+    plot_gaussian_sampling,
     plot_reverse_chain_errors,
+    record_chain_moments,
     run_reverse_chain,
     save_reverse_chain_animation,
 )
 from mlcast.models.diffusion.scheduler import extract_schedule_value
+
+# Tolerance, in standard errors, for comparing sample statistics with their expected values.
+N_STANDARD_ERRORS = 5.0
 
 
 def _build_diffusion_net(
@@ -122,6 +129,86 @@ def test_oracle_denoiser_with_fresh_noise_recovers_clean_latent() -> None:
     torch.testing.assert_close(chain.final_latent, clean_latent, atol=1e-4, rtol=0)
     for predicted_clean_latent in chain.predicted_clean_latents:
         torch.testing.assert_close(predicted_clean_latent, clean_latent, atol=1e-4, rtol=0)
+
+
+@pytest.mark.parametrize("eta", [0.0, 1.0])
+@pytest.mark.parametrize("n_sampling_steps", [None, 50])
+def test_gaussian_optimal_denoiser_samples_target_distribution(
+    plot_dir: Path | None, n_sampling_steps: int | None, eta: float
+) -> None:
+    """DDIM with the closed-form optimal denoiser for N(mu, sigma^2) data must sample that distribution (0.1.2).
+
+    Each element of the latent is an independent draw. Two checks:
+
+    - At every visited step, and for the output, the sample mean and variance must equal the
+      exact mean and variance of the discrete DDIM chain (propagated analytically, since every
+      step is linear for Gaussian data) within sampling error. This checks the sampler code,
+      including the fresh noise added when ``eta > 0``, without any tolerance for
+      discretisation error.
+    - Visiting every diffusion step, the output must match ``N(mu, sigma^2)`` within sampling
+      error, both for ``eta = 1`` (ancestral sampling) and for ``eta = 0`` (deterministic DDIM,
+      a discretised probability-flow ODE mapping N(0, 1) noise to the data distribution).
+
+    With skipped steps the discrete chain itself under-disperses (for this schedule and
+    ``sigma = 0.5``, by about 11 % at ``eta = 0`` and 21 % at ``eta = 1`` with 50 of 1000 steps);
+    there the output is checked against the exact discrete chain only, plus the mean against
+    ``mu``.
+    """
+    torch.manual_seed(0)
+    mu, sigma = 1.5, 0.5
+    net = build_gaussian_optimal_diffusion_net(mu=mu, sigma=sigma, n_diffusion_steps=1000)
+    sampler = DDIMSampler(net, n_sampling_steps=n_sampling_steps, eta=eta)
+    # The draws are laid out along forecast time, so that the (ignored) conditioner, which runs on
+    # the input latents at every step, only sees a tiny field and the test stays fast.
+    n_draws = 6400 * 4 * 4
+    output_shape = (1, 1, 6400, 4, 4)
+    input_latents = torch.zeros(1, 1, 2, 4, 4)
+
+    sampled, samples = record_chain_moments(sampler, input_latents, output_shape)
+    expected = compute_gaussian_ddim_chain_moments(sampler, mu=mu, sigma=sigma)
+
+    def assert_moments_close(
+        mean: torch.Tensor, variance: torch.Tensor, expected_mean: torch.Tensor, expected_variance: torch.Tensor
+    ) -> None:
+        """Assert sample moments match expected ones within ``N_STANDARD_ERRORS`` standard errors.
+
+        Parameters
+        ----------
+        mean, variance : torch.Tensor
+            Sample mean and variance.
+        expected_mean, expected_variance : torch.Tensor
+            Expected mean and variance; the standard errors are computed from the expected variance.
+        """
+        mean_error = N_STANDARD_ERRORS * torch.sqrt(expected_variance / n_draws)
+        variance_error = N_STANDARD_ERRORS * expected_variance * (2 / (n_draws - 1)) ** 0.5
+        assert torch.all((mean - expected_mean).abs() <= mean_error), (mean, expected_mean)
+        assert torch.all((variance - expected_variance).abs() <= variance_error), (variance, expected_variance)
+
+    assert sampled.steps == expected.steps
+    assert_moments_close(sampled.means, sampled.variances, expected.means, expected.variances)
+    final_mean = torch.tensor(sampled.final_mean, dtype=torch.float64)
+    final_variance = torch.tensor(sampled.final_variance, dtype=torch.float64)
+    assert_moments_close(
+        final_mean,
+        final_variance,
+        torch.tensor(expected.final_mean, dtype=torch.float64),
+        torch.tensor(expected.final_variance, dtype=torch.float64),
+    )
+    target_variance = torch.tensor(sigma**2, dtype=torch.float64)
+    if n_sampling_steps is None:
+        assert_moments_close(final_mean, final_variance, torch.tensor(mu, dtype=torch.float64), target_variance)
+    else:
+        assert abs(sampled.final_mean - mu) <= N_STANDARD_ERRORS * sigma / n_draws**0.5 + 0.01
+
+    if plot_dir is not None:
+        suffix = f"{'all' if n_sampling_steps is None else n_sampling_steps}_steps_eta{eta:g}"
+        title = (
+            f"Gaussian optimal denoiser, DDIM eta={eta:g}, "
+            f"{len(expected.steps)} of {net.n_diffusion_steps} steps, {n_draws} draws"
+        )
+        plot_gaussian_sampling(samples, sampled, expected, net, mu=mu, sigma=sigma, title=title).savefig(
+            plot_dir / f"0.1.2_gaussian_sampling_{suffix}.png", dpi=150
+        )
 
 
 @pytest.mark.parametrize("n_sampling_steps", [0, 201])
