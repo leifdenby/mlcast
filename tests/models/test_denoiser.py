@@ -13,6 +13,7 @@ from mlcast.models.diffusion import (
     DiffusionScheduler,
     LatentDiffusionNet,
 )
+from mlcast.models.diffusion.diagnostics import GaussianOptimalDenoiser, OracleDenoiser
 
 
 class _ZeroDenoiser(BaseDenoiser):
@@ -45,6 +46,16 @@ def test_denoiser_unet_is_a_base_denoiser() -> None:
     denoiser = DenoiserUNet(latent_channels=1, condition_channels=4, hidden_channels=4, num_blocks=1)
 
     assert isinstance(denoiser, BaseDenoiser)
+
+
+def test_diagnostic_denoisers_are_base_denoisers() -> None:
+    """The closed-form denoisers used to check the sampler implement ``BaseDenoiser`` too."""
+    scheduler = DiffusionScheduler(n_diffusion_steps=10)
+    oracle = OracleDenoiser(clean_latent=torch.zeros(1, 1, 2, 4, 4), scheduler=scheduler)
+    gaussian_optimal = GaussianOptimalDenoiser(mu=0.0, sigma=1.0, scheduler=scheduler)
+
+    assert isinstance(oracle, BaseDenoiser)
+    assert isinstance(gaussian_optimal, BaseDenoiser)
 
 
 def test_custom_base_denoiser_plugs_into_latent_diffusion_net() -> None:
