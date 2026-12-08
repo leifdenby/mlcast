@@ -21,11 +21,11 @@ check can be inspected by eye:
   `q_sample` and the reverse step).
   *Plot:* animation of the reverse chain from pure noise to the clean latent, next to the target;
   error vs diffusion step.
-- [ ] **0.1.2 Analytic Gaussian:** with data ~ N(mu, sigma^2) and the closed-form optimal noise
+- [x] **0.1.2 Analytic Gaussian:** with data ~ N(mu, sigma^2) and the closed-form optimal noise
   predictor, samples have mean mu and variance sigma^2 (checks the stochastic part of sampling).
   *Plot:* histogram of the samples against the target density; sample mean and variance vs
   diffusion step.
-- [ ] **0.1.3 `q_sample` statistics:** for unit-variance input, the variance at each step matches
+- [x] **0.1.3 `q_sample` statistics:** for unit-variance input, the variance at each step matches
   the schedule, and the last step is close to N(0, 1) for the configured number of steps.
   *Plot:* signal and noise weights (sqrt(alpha_bar_k), sqrt(1 - alpha_bar_k)) vs step for 100 and
   1000 steps, empirical vs theoretical variance, and a strip of one field noised at selected
