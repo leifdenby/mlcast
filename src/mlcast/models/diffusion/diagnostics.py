@@ -468,6 +468,103 @@ def plot_gaussian_sampling(
     return fig
 
 
+def plot_q_sample_statistics(
+    net: LatentDiffusionNet,
+    signal_variance: Float[torch.Tensor, " n_diffusion_steps"],
+    noise_variance: Float[torch.Tensor, " n_diffusion_steps"],
+    total_variance: Float[torch.Tensor, " n_diffusion_steps"],
+) -> "Figure":
+    """Plot the schedule weights and the empirical vs theoretical variance of ``q_sample``.
+
+    Parameters
+    ----------
+    net : LatentDiffusionNet
+        Network holding the noise schedule.
+    signal_variance : Float[torch.Tensor, "n_diffusion_steps"]
+        Empirical variance of the part of ``x_k`` explained by the clean
+        latent, per diffusion step (theory: ``alpha_bar_k``).
+    noise_variance : Float[torch.Tensor, "n_diffusion_steps"]
+        Empirical variance of the rest of ``x_k`` (theory: ``1 - alpha_bar_k``).
+    total_variance : Float[torch.Tensor, "n_diffusion_steps"]
+        Empirical variance of ``x_k`` (theory: ``1`` for unit-variance input).
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        The figure.
+    """
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    steps = torch.arange(net.n_diffusion_steps).numpy()
+    alpha_bar = net.alphas_cumprod.double()
+
+    fig = Figure(figsize=(10, 3.6), layout="constrained")
+    FigureCanvasAgg(fig)
+    ax_weights, ax_var = fig.subplots(1, 2)
+    ax_weights.plot(steps, alpha_bar.sqrt().numpy(), label=r"signal weight $\sqrt{\bar\alpha_k}$")
+    ax_weights.plot(steps, (1 - alpha_bar).sqrt().numpy(), label=r"noise weight $\sqrt{1-\bar\alpha_k}$")
+    ax_weights.set_xlabel("diffusion step $k$")
+    ax_weights.set_ylim(0, 1.05)
+    ax_weights.set_title(
+        f"{net.n_diffusion_steps} steps: last-step signal weight {float(alpha_bar[-1].sqrt()):.3g}", fontsize=10
+    )
+    ax_weights.legend(fontsize=8)
+
+    for empirical, theory, label in (
+        (total_variance, torch.ones_like(alpha_bar), "total"),
+        (signal_variance, alpha_bar, "signal"),
+        (noise_variance, 1 - alpha_bar, "noise"),
+    ):
+        (line,) = ax_var.plot(steps, empirical.numpy(), lw=2.5, alpha=0.5, label=f"{label}, empirical")
+        ax_var.plot(steps, theory.numpy(), "--", color=line.get_color(), label=f"{label}, theory")
+    ax_var.set_xlabel("diffusion step $k$")
+    ax_var.set_ylabel(r"variance of $x_k$ (unit-variance input)")
+    ax_var.legend(fontsize=8, ncols=3, loc="center", bbox_to_anchor=(0.5, 0.75))
+    return fig
+
+
+def plot_noised_field_strip(
+    net: LatentDiffusionNet, field: Float[torch.Tensor, "height width"], steps: list[int], seed: int = 0
+) -> "Figure":
+    """Plot one field noised with ``q_sample`` to each of the given diffusion steps (one fixed noise).
+
+    Parameters
+    ----------
+    net : LatentDiffusionNet
+        Network whose ``q_sample`` and schedule are used.
+    field : Float[torch.Tensor, "height width"]
+        Clean field.
+    steps : list of int
+        Diffusion steps to show.
+    seed : int, optional
+        Seed for the noise. Default is ``0``.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+        The figure.
+    """
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    clean = field[None, None, None].expand(len(steps), 1, 1, *field.shape).contiguous()
+    noise = torch.randn(field.shape, generator=torch.Generator().manual_seed(seed)).expand_as(clean).contiguous()
+    noisy = net.q_sample(clean, torch.tensor(steps, dtype=torch.long), noise=noise)
+    vmax = float(noisy.abs().max())
+
+    fig = Figure(figsize=(1.8 * len(steps) + 0.8, 2.2), layout="constrained")
+    FigureCanvasAgg(fig)
+    axes = fig.subplots(1, len(steps))
+    for ax, step, image in zip(axes, steps, noisy[:, 0, 0], strict=True):
+        mappable = ax.imshow(image.numpy(), vmin=-vmax, vmax=vmax, cmap="RdBu_r")
+        ax.set_title(rf"$k$ = {step}, $\sqrt{{\bar\alpha_k}}$ = {float(net.sqrt_alphas_cumprod[step]):.2f}", fontsize=8)
+        ax.set_xticks([])
+        ax.set_yticks([])
+    fig.colorbar(mappable, ax=list(axes), shrink=0.8)
+    return fig
+
+
 def build_moving_blob_latent(
     n_steps: int,
     height: int = 16,

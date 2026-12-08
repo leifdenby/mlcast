@@ -25,7 +25,7 @@ check can be inspected by eye:
   predictor, samples have mean mu and variance sigma^2 (checks the stochastic part of sampling).
   *Plot:* histogram of the samples against the target density; sample mean and variance vs
   diffusion step.
-- [ ] **0.1.3 `q_sample` statistics:** for unit-variance input, the variance at each step matches
+- [x] **0.1.3 `q_sample` statistics:** for unit-variance input, the variance at each step matches
   the schedule, and the last step is close to N(0, 1) for the configured number of steps.
   *Plot:* signal and noise weights (sqrt(alpha_bar_k), sqrt(1 - alpha_bar_k)) vs step for 100 and
   1000 steps, empirical vs theoretical variance, and a strip of one field noised at selected

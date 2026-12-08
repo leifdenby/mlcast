@@ -24,7 +24,7 @@ base config on the CLI. It has breaking changes; see [UPGRADING.md](UPGRADING.md
   [\#16](https://github.com/mlcast-community/mlcast/pull/16), @leifdenby
 - Diffusion checks against closed-form results: a `GaussianOptimalDenoiser` with exact moment propagation through
   the DDIM chain (`compute_gaussian_ddim_chain_moments`), tests that DDIM (eta 0 and 1) samples N(mu, sigma^2)
-  data, with plots via `--plot-dir`.
+  data, and tests that `q_sample` statistics match the noise schedule, with plots via `--plot-dir`.
   [\#16](https://github.com/mlcast-community/mlcast/pull/16), @leifdenby
 
 ### Changed
