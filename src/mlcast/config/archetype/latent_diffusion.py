@@ -13,7 +13,13 @@ from mlcast.data.datamodules import ForecastingDataModule, ReconstructionDataMod
 from mlcast.data.sequence import SourceDataIndexedSequenceDataset
 from mlcast.data.source_data.sampling import ImportanceSelector, UniformSelector
 from mlcast.models.autoencoder import AutoencoderNet, Decoder, Encoder
-from mlcast.models.diffusion import ConditionerNet, DenoiserUNet, DiffusionScheduler, LatentDiffusionNet
+from mlcast.models.diffusion import (
+    ConditionerNet,
+    DDIMSampler,
+    DenoiserUNet,
+    DiffusionScheduler,
+    LatentDiffusionNet,
+)
 from mlcast.modules.forecasting import LatentSpaceForecastingTaskModule
 from mlcast.modules.reconstruction import ReconstructionTaskModule
 
@@ -137,6 +143,8 @@ def latent_diffusion_experiment() -> LatentDiffusionTrainingExperiment:
         optimizer=fdl.Partial(torch.optim.AdamW, lr=1e-4, betas=(0.5, 0.9), weight_decay=1e-3, fused=True),
         lr_scheduler=fdl.Partial(torch.optim.lr_scheduler.ReduceLROnPlateau, mode="min", factor=0.25, patience=3),
         ema_decay=0.9999,
+        # Deterministic DDIM over 50 of the 1000 diffusion steps (LDCast also samples in 50 steps).
+        sampler=fdl.Partial(DDIMSampler, n_sampling_steps=50, eta=0.0),
     )
     stage2_trainer = pl.Trainer(
         accelerator="auto",

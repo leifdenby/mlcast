@@ -19,7 +19,7 @@ from jaxtyping import Float, Int, jaxtyped
 
 from mlcast.models.diffusion.conditioner import ConditionerNet
 from mlcast.models.diffusion.net import LatentDiffusionNet
-from mlcast.models.diffusion.sampler import DiffusionSampler
+from mlcast.models.diffusion.sampler import BaseDiffusionSampler
 from mlcast.models.diffusion.scheduler import DiffusionScheduler, extract_schedule_value
 
 if TYPE_CHECKING:
@@ -179,16 +179,16 @@ class ReverseChain:
 
 
 def run_reverse_chain(
-    net: LatentDiffusionNet,
+    sampler: BaseDiffusionSampler,
     input_latents: Float[torch.Tensor, "batch latent_channels input_steps height width"],
     output_shape: tuple[int, int, int, int, int],
 ) -> ReverseChain:
-    """Run ``DiffusionSampler`` and record every step of the reverse chain.
+    """Run a sampler and record every step of the reverse chain.
 
     Parameters
     ----------
-    net : LatentDiffusionNet
-        Diffusion network to sample with.
+    sampler : BaseDiffusionSampler
+        Sampler (with its diffusion network) to run.
     input_latents : Float[torch.Tensor, "batch latent_channels input_steps height width"]
         Encoded input-history latents.
     output_shape : tuple of int
@@ -220,7 +220,7 @@ def run_reverse_chain(
         predicted_clean_latents.append(predicted_clean_latent.detach().clone())
 
     with torch.no_grad():
-        final_latent = DiffusionSampler(net).sample(input_latents, output_shape, step_callback=record_step)
+        final_latent = sampler.sample(input_latents, output_shape, step_callback=record_step)
     return ReverseChain(
         steps=steps,
         noisy_latents=torch.stack(noisy_latents),

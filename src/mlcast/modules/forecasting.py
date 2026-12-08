@@ -16,7 +16,7 @@ from mlcast.losses import build_loss
 from mlcast.models.autoencoder import AutoencoderNet
 from mlcast.models.diffusion.ema import ExponentialMovingAverage
 from mlcast.models.diffusion.net import LatentDiffusionNet
-from mlcast.models.diffusion.sampler import DiffusionSampler
+from mlcast.models.diffusion.sampler import BaseDiffusionSampler, DDIMSampler
 from mlcast.visualization import log_images
 
 
@@ -489,6 +489,11 @@ class LatentSpaceForecastingTaskModule(BaseForecastingTaskModule):
         process amplifies small weight fluctuations, and EMA averaging
         suppresses that noise for cleaner samples at inference time. Default is
         ``None`` (no EMA).
+    sampler : Callable[[LatentDiffusionNet], BaseDiffusionSampler] or None, optional
+        Factory that builds the sampler used for forecast generation from the
+        diffusion network, e.g. ``fdl.Partial(DDIMSampler, n_sampling_steps=50)``.
+        Default is ``None`` (``DDIMSampler`` visiting every diffusion step,
+        deterministic).
     """
 
     def __init__(
@@ -500,6 +505,7 @@ class LatentSpaceForecastingTaskModule(BaseForecastingTaskModule):
         optimizer: Callable[..., torch.optim.Optimizer] | None = None,
         lr_scheduler: Callable[..., torch.optim.lr_scheduler.LRScheduler] | None = None,
         ema_decay: float | None = None,
+        sampler: Callable[[LatentDiffusionNet], BaseDiffusionSampler] | None = None,
     ) -> None:
         super().__init__(optimizer=optimizer, lr_scheduler=lr_scheduler)
         if forecast_steps < 1:
@@ -510,7 +516,7 @@ class LatentSpaceForecastingTaskModule(BaseForecastingTaskModule):
         self.save_hyperparameters("forecast_steps", "ensemble_size", "ema_decay")
         self.autoencoder = autoencoder
         self.diffusion_net = diffusion_net
-        self.sampler = DiffusionSampler(diffusion_net)
+        self.sampler = (sampler or DDIMSampler)(diffusion_net)
         self.ema = ExponentialMovingAverage(diffusion_net, decay=ema_decay) if ema_decay is not None else None
 
     def _freeze_autoencoder(self) -> None:

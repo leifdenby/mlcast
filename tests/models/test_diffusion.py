@@ -1,10 +1,12 @@
 from pathlib import Path
 
+import pytest
 import torch
 from loguru import logger
 
 from mlcast.models.diffusion import (
     ConditionerNet,
+    DDIMSampler,
     DenoiserUNet,
     DiffusionScheduler,
     LatentDiffusionNet,
@@ -51,24 +53,30 @@ def test_latent_diffusion_net_api() -> None:
     assert predicted_noise.shape == noised_target.shape
 
 
-def test_oracle_denoiser_recovers_clean_latent(plot_dir: Path | None) -> None:
-    """Sampling with a perfect denoiser must follow the forward process back to the clean latent (0.1.1).
+@pytest.mark.parametrize("n_sampling_steps", [None, 20])
+def test_oracle_denoiser_recovers_clean_latent(plot_dir: Path | None, n_sampling_steps: int | None) -> None:
+    """Deterministic DDIM with a perfect denoiser must follow the forward process back to the clean latent (0.1.1).
 
     With the exact noise, the sampler's predicted clean latent is exact at every step, and each
-    reverse step must land on the forward-process state of the previous step,
-    ``x_k = sqrt(alpha_bar_k) * x_0 + sqrt(1 - alpha_bar_k) * noise``, for one fixed noise. Only
-    checking the final output would not be enough: the last step recovers ``x_0`` whatever the
-    earlier steps did. Checking every step catches wrong schedule indices or reverse-step formulas.
+    reverse step must land on the forward-process state of the next visited step,
+    ``x_k = sqrt(alpha_bar_k) * x_0 + sqrt(1 - alpha_bar_k) * noise``, for one fixed noise. This
+    holds both when visiting every diffusion step and when skipping steps. Only checking the final
+    output would not be enough: the last step recovers ``x_0`` whatever the earlier steps did.
+    Checking every step catches wrong schedule indices or reverse-step formulas.
     """
     torch.manual_seed(0)
     n_diffusion_steps = 200
     clean_latent = build_moving_blob_latent(n_steps=3, height=32, width=32)
     net = build_oracle_diffusion_net(clean_latent, n_diffusion_steps=n_diffusion_steps)
     input_latents = torch.randn(1, 1, 2, *clean_latent.shape[-2:])
+    sampler = DDIMSampler(net, n_sampling_steps=n_sampling_steps, eta=0.0)
 
-    chain = run_reverse_chain(net, input_latents, output_shape=tuple(clean_latent.shape))
+    chain = run_reverse_chain(sampler, input_latents, output_shape=tuple(clean_latent.shape))
 
-    assert chain.steps == list(reversed(range(n_diffusion_steps)))
+    expected_n_steps = n_sampling_steps or n_diffusion_steps
+    assert len(chain.steps) == expected_n_steps
+    assert chain.steps[0] == n_diffusion_steps - 1 and chain.steps[-1] == 0
+    assert chain.steps == sorted(chain.steps, reverse=True)
     torch.testing.assert_close(chain.final_latent, clean_latent, atol=1e-4, rtol=0)
     for predicted_clean_latent in chain.predicted_clean_latents:
         torch.testing.assert_close(predicted_clean_latent, clean_latent, atol=1e-4, rtol=0)
@@ -89,8 +97,39 @@ def test_oracle_denoiser_recovers_clean_latent(plot_dir: Path | None) -> None:
         torch.testing.assert_close(noisy_latent, expected, atol=1e-4, rtol=0)
 
     if plot_dir is not None:
-        plot_reverse_chain_errors(chain, clean_latent).savefig(plot_dir / "0.1.1_oracle_reverse_chain_errors.png")
-        save_reverse_chain_animation(chain, clean_latent, plot_dir / "0.1.1_oracle_reverse_chain.gif")
+        suffix = "all_steps" if n_sampling_steps is None else f"{n_sampling_steps}_steps"
+        plot_reverse_chain_errors(chain, clean_latent).savefig(
+            plot_dir / f"0.1.1_oracle_reverse_chain_errors_{suffix}.png"
+        )
+        save_reverse_chain_animation(chain, clean_latent, plot_dir / f"0.1.1_oracle_reverse_chain_{suffix}.gif")
+
+
+def test_oracle_denoiser_with_fresh_noise_recovers_clean_latent() -> None:
+    """Stochastic DDIM (eta = 1, ancestral DDPM) with a perfect denoiser must still end at the clean latent.
+
+    With fresh noise each step the intermediate states no longer follow one fixed noise, but the
+    predicted clean latent must stay exact and the chain must end at it.
+    """
+    torch.manual_seed(0)
+    clean_latent = build_moving_blob_latent(n_steps=3, height=32, width=32)
+    net = build_oracle_diffusion_net(clean_latent, n_diffusion_steps=200)
+    input_latents = torch.randn(1, 1, 2, *clean_latent.shape[-2:])
+
+    chain = run_reverse_chain(
+        DDIMSampler(net, n_sampling_steps=50, eta=1.0), input_latents, output_shape=tuple(clean_latent.shape)
+    )
+
+    torch.testing.assert_close(chain.final_latent, clean_latent, atol=1e-4, rtol=0)
+    for predicted_clean_latent in chain.predicted_clean_latents:
+        torch.testing.assert_close(predicted_clean_latent, clean_latent, atol=1e-4, rtol=0)
+
+
+@pytest.mark.parametrize("n_sampling_steps", [0, 201])
+def test_ddim_sampler_rejects_invalid_number_of_steps(n_sampling_steps: int) -> None:
+    """DDIMSampler should reject step counts outside 1..n_diffusion_steps."""
+    net = build_oracle_diffusion_net(build_moving_blob_latent(n_steps=1), n_diffusion_steps=200)
+    with pytest.raises(ValueError, match="n_sampling_steps"):
+        DDIMSampler(net, n_sampling_steps=n_sampling_steps)
 
 
 def test_denoiser_warns_once_when_context_time_differs() -> None:

@@ -181,9 +181,11 @@ mlcast train \
     --config set:trainer.max_epochs=50
 
 # Run two-stage latent diffusion training with a shorter diffusion schedule
+# (the sampler cannot visit more steps than the schedule has)
 mlcast train \
     --config config:latent_diffusion_experiment \
-    --config set:stage2.pl_module.diffusion_net.scheduler.n_diffusion_steps=20
+    --config set:stage2.pl_module.diffusion_net.scheduler.n_diffusion_steps=20 \
+    --config set:stage2.pl_module.sampler.n_sampling_steps=20
 
 # Inspect the fully resolved config without starting training
 mlcast train --config config:convgru_training_experiment --config fiddler:use_random_sampler --print_config_and_exit
@@ -233,8 +235,9 @@ cfg = latent_diffusion_experiment.as_buildable()
 # Applied once — @applies_to_experiments walks both stages automatically
 use_random_sampler(cfg)
 
-# Override the diffusion noise schedule
+# Override the diffusion noise schedule (and the sampler, which cannot visit more steps than that)
 cfg.stage2.pl_module.diffusion_net.scheduler.n_diffusion_steps = 20
+cfg.stage2.pl_module.sampler.n_sampling_steps = 20
 
 # train_from_config applies to the full two-stage experiment
 train_from_config(cfg)
@@ -576,9 +579,11 @@ with the trained (frozen) encoder, the target is encoded with the same encoder,
 a random diffusion step index is drawn per sample, noise is added to the target latents,
 and the denoiser is trained to predict the added noise.
 
-Inference uses a [`DiffusionSampler`](src/mlcast/models/diffusion/sampler.py)
+Inference uses a [`DDIMSampler`](src/mlcast/models/diffusion/sampler.py)
 to progressively denoise random latents conditioned on encoded input history.
-The reverse diffusion loop steps backward through the schedule, and the final
+The reverse diffusion loop steps backward through the schedule (by default
+deterministically, `eta=0`, over 50 of the 1000 diffusion steps; set via the task
+module's `sampler` factory), and the final
 denoised latent is decoded back to data space by the trained decoder, giving
 an explicit ensemble dimension in the output shape
 `(batch, forecast_steps, ensemble_size, channels, height, width)`. When

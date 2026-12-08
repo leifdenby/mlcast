@@ -75,6 +75,14 @@ check can be inspected by eye:
 ## 2. Architecture fixes (step 1a)
 - [ ] `BaseDenoiser` ABC with `forward(noisy, diffusion_step_index, context)`; `DenoiserUNet` as
   one implementation (`net.py:22`, `denoiser.py:55`). Reply on both threads.
+- [x] Sampler: `DiffusionSampler` replaced by `DDIMSampler` (`eta`, `n_sampling_steps`) behind a
+  `BaseDiffusionSampler` interface; the task module takes a `sampler` factory; the latent diffusion
+  config samples deterministically over 50 of 1000 steps. A `diffusers` scheduler can later be
+  wrapped as another `BaseDiffusionSampler` (follow-up PR).
+- [ ] Noise schedule type configurable: ours is linear in beta (DDPM); LDCast / CompVis latent
+  diffusion use linear in sqrt(beta) (`scaled_linear` in diffusers). Needed to match LDCast (0.4.2).
+- [ ] Possibly: a `generator` argument on `sample()` for reproducible individual forecasts without
+  the global seed.
 - [ ] Decide: diffusers-compatible scheduler interface (`add_noise`, `set_timesteps`, `step`,
   `prediction_type`; moves `q_sample` and the reverse step out of the net and sampler) in this PR
   or a follow-up.

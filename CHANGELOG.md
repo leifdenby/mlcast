@@ -13,9 +13,14 @@ base config on the CLI. It has breaking changes; see [UPGRADING.md](UPGRADING.md
 ### Added
 
 - Latent diffusion: an autoencoder (`AutoencoderNet`, `Encoder`, `Decoder`), latent diffusion components
-  (`LatentDiffusionNet`, `DenoiserUNet`, `ConditionerNet`, `DiffusionScheduler`, `DiffusionSampler`,
-  `ExponentialMovingAverage`), the task modules `ReconstructionTaskModule` and `LatentSpaceForecastingTaskModule`, and
-  the two-stage `latent_diffusion_experiment` config.
+  (`LatentDiffusionNet`, `DenoiserUNet`, `ConditionerNet`, `DiffusionScheduler`, `ExponentialMovingAverage`), a
+  DDIM sampler (`DDIMSampler`, with `eta` and `n_sampling_steps`, behind a `BaseDiffusionSampler` interface), the
+  task modules `ReconstructionTaskModule` and `LatentSpaceForecastingTaskModule` (with a configurable `sampler`
+  factory), and the two-stage `latent_diffusion_experiment` config.
+  [\#16](https://github.com/mlcast-community/mlcast/pull/16), @leifdenby
+- Diffusion diagnostics (`mlcast.models.diffusion.diagnostics`), a `--plot-dir` pytest option for writing
+  diagnostic plots from tests, and `docs/latent_diffusion.ipynb` documenting the latent diffusion components and
+  how they are verified.
   [\#16](https://github.com/mlcast-community/mlcast/pull/16), @leifdenby
 
 ### Changed

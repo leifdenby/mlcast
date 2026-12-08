@@ -57,7 +57,7 @@ class LatentDiffusionNet(nn.Module):
     added noise (MSE). Only the conditioner and denoiser have trainable
     parameters.
 
-    Sampling (see ``DiffusionSampler``): start from pure noise at the last
+    Sampling (see ``DDIMSampler``): start from pure noise at the last
     diffusion step and repeatedly call :meth:`forward` to estimate the noise,
     stepping the index down to 0 to get a forecast latent, which the
     autoencoder then decodes.
