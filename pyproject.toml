@@ -124,6 +124,11 @@ lint.select = [
 ]
 lint.ignore = [ "F722" ]
 
+[tool.pytest.ini_options]
+markers = [
+  "slow: slow tests (e.g. training small models); skipped unless run with --run-slow or -m slow",
+]
+
 [tool.mypy]
 strict = false
 mypy_path = "src"

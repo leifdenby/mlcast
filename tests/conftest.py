@@ -5,16 +5,27 @@ import pytest
 import xarray as xr
 
 PLOT_DIR_ENV_VAR = "MLCAST_TEST_PLOT_DIR"
+SLOW_MARKER = "slow"
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
-    """Add the ``--plot-dir`` option for writing diagnostic plots from tests.
+    """Add the ``--plot-dir`` and ``--run-slow`` options.
 
     Parameters
     ----------
     parser : pytest.Parser
         The pytest command-line parser.
     """
+    parser.addoption(
+        "--run-slow",
+        action="store_true",
+        default=False,
+        help=(
+            f"Run tests marked '{SLOW_MARKER}' (they are skipped by default). "
+            f"Selecting them with a marker expression that mentions '{SLOW_MARKER}', e.g. '-m {SLOW_MARKER}', "
+            "also runs them."
+        ),
+    )
     parser.addoption(
         "--plot-dir",
         default=None,
@@ -24,6 +35,24 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             "Without it, tests skip plotting."
         ),
     )
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Skip tests marked ``slow`` unless ``--run-slow`` is given or ``-m`` mentions ``slow``.
+
+    Parameters
+    ----------
+    config : pytest.Config
+        The pytest config, used to read the options.
+    items : list of pytest.Item
+        The collected tests.
+    """
+    if config.getoption("--run-slow") or SLOW_MARKER in (config.getoption("-m") or ""):
+        return
+    skip_slow = pytest.mark.skip(reason=f"slow test: use --run-slow or -m {SLOW_MARKER} to run it")
+    for item in items:
+        if SLOW_MARKER in item.keywords:
+            item.add_marker(skip_slow)
 
 
 @pytest.fixture(scope="session")

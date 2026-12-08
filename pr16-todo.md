@@ -32,17 +32,17 @@ check can be inspected by eye:
   steps.
 
 ### 0.2 Slow tests on synthetic data (mark `slow`, loose thresholds)
-- [ ] **0.2.1 Overfit one batch:** loss close to 0 and near-perfect samples.
+- [x] **0.2.1 Overfit one batch:** loss close to 0 and near-perfect samples.
   *Plot:* loss curve; target vs sampled forecast.
-- [ ] **0.2.2 Moving blob:** future = past shifted by a known velocity; samples move the blob
+- [x] **0.2.2 Moving blob:** future = past shifted by a known velocity; samples move the blob
   correctly (the conditioning is used).
   *Plot:* animation of input frames followed by target frames and several sampled ensemble
   members side by side.
-- [ ] **0.2.3 Two outcomes:** the blob moves left or right with 50% each; samples cover both modes
+- [x] **0.2.3 Two outcomes:** the blob moves left or right with 50% each; samples cover both modes
   rather than a blurred average.
   *Plot:* grid of samples; histogram of the blob's displacement across samples (should be
   bimodal).
-- [ ] **0.2.4 Shuffled-history control:** shuffling input histories within a batch must clearly
+- [x] **0.2.4 Shuffled-history control:** shuffling input histories within a batch must clearly
   raise the loss.
   *Plot:* loss with true vs shuffled histories; samples for the same target with the true and a
   wrong history.
