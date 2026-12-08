@@ -238,6 +238,8 @@ use_random_sampler(cfg)
 # Override the diffusion noise schedule (and the sampler, which cannot visit more steps than that)
 cfg.stage2.pl_module.diffusion_net.scheduler.n_diffusion_steps = 20
 cfg.stage2.pl_module.sampler.n_sampling_steps = 20
+# Use LDCast's noise schedule (linear in sqrt(beta)) instead of the default DDPM one (linear in beta)
+cfg.stage2.pl_module.diffusion_net.scheduler.beta_schedule = "scaled_linear"
 
 # train_from_config applies to the full two-stage experiment
 train_from_config(cfg)
@@ -570,7 +572,8 @@ The latent diffusion model is built from a
   noise (`eps` parameterization) that was applied to reach the current
   diffusion step.
 - **DiffusionScheduler** — defines the forward diffusion noise schedule
-  (linear beta schedule by default) and provides the pre-computed alpha/beta
+  (linear in beta by default, or `beta_schedule="scaled_linear"`, linear in
+  sqrt(beta) as in LDCast) and provides the pre-computed alpha/beta
   buffers used by the forward and reverse processes.
 
 Training uses a standard MSE diffusion loss (`DiffusionLoss` in

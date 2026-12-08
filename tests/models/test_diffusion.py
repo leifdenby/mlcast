@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import get_args
 
 import pytest
 import torch
@@ -24,14 +25,20 @@ from mlcast.models.diffusion.diagnostics import (
     run_reverse_chain,
     save_reverse_chain_animation,
 )
-from mlcast.models.diffusion.scheduler import extract_schedule_value
+from mlcast.models.diffusion.scheduler import BetaSchedule, extract_schedule_value
 
 # Tolerance, in standard errors, for comparing sample statistics with their expected values.
 N_STANDARD_ERRORS = 5.0
 
 
+BETA_SCHEDULES: tuple[BetaSchedule, ...] = get_args(BetaSchedule)
+
+
 def _build_diffusion_net(
-    latent_channels: int = 1, hidden_channels: int = 8, n_diffusion_steps: int = 4
+    latent_channels: int = 1,
+    hidden_channels: int = 8,
+    n_diffusion_steps: int = 4,
+    beta_schedule: BetaSchedule = "linear",
 ) -> LatentDiffusionNet:
     conditioner = ConditionerNet(latent_channels=latent_channels, hidden_channels=hidden_channels, num_blocks=1)
     denoiser = DenoiserUNet(
@@ -40,8 +47,39 @@ def _build_diffusion_net(
         hidden_channels=hidden_channels,
         num_blocks=1,
     )
-    scheduler = DiffusionScheduler(n_diffusion_steps=n_diffusion_steps)
+    scheduler = DiffusionScheduler(n_diffusion_steps=n_diffusion_steps, beta_schedule=beta_schedule)
     return LatentDiffusionNet(conditioner=conditioner, denoiser=denoiser, scheduler=scheduler)
+
+
+def test_linear_beta_schedule_is_linear_in_beta() -> None:
+    """The default ``linear`` schedule must be linear in beta between ``beta_start`` and ``beta_end`` (DDPM)."""
+    betas = DiffusionScheduler(n_diffusion_steps=1000).buffers(device=torch.device("cpu"), dtype=torch.float64)["betas"]
+
+    torch.testing.assert_close(betas, torch.linspace(1e-4, 2e-2, 1000, dtype=torch.float64))
+
+
+def test_scaled_linear_beta_schedule_matches_ldcast() -> None:
+    """The ``scaled_linear`` schedule must be linear in sqrt(beta) and reproduce LDCast's schedule.
+
+    The reference is LDCast's ``make_beta_schedule("linear", 1000, linear_start=1e-4, linear_end=2e-2)``
+    (``ldcast/models/diffusion/utils.py``), written out here, with LDCast's default bounds.
+    """
+    buffers = DiffusionScheduler(n_diffusion_steps=1000, beta_schedule="scaled_linear").buffers(
+        device=torch.device("cpu"), dtype=torch.float64
+    )
+    ldcast_betas = torch.linspace(1e-4**0.5, 2e-2**0.5, 1000, dtype=torch.float64) ** 2
+
+    torch.testing.assert_close(buffers["betas"], ldcast_betas)
+    torch.testing.assert_close(buffers["betas"][[0, -1]], torch.tensor([1e-4, 2e-2], dtype=torch.float64))
+    sqrt_beta_increments = buffers["betas"].sqrt().diff()
+    torch.testing.assert_close(sqrt_beta_increments, torch.full_like(sqrt_beta_increments, sqrt_beta_increments[0]))
+    torch.testing.assert_close(buffers["alphas_cumprod"], torch.cumprod(1 - ldcast_betas, dim=0))
+
+
+def test_diffusion_scheduler_rejects_unknown_beta_schedule() -> None:
+    """An unknown schedule name must raise rather than silently fall back to a default."""
+    with pytest.raises(ValueError, match="beta_schedule"):
+        DiffusionScheduler(beta_schedule="cosine")  # type: ignore[arg-type]
 
 
 def test_latent_diffusion_net_api() -> None:
@@ -62,8 +100,11 @@ def test_latent_diffusion_net_api() -> None:
     assert predicted_noise.shape == noised_target.shape
 
 
+@pytest.mark.parametrize("beta_schedule", BETA_SCHEDULES)
 @pytest.mark.parametrize("n_sampling_steps", [None, 20])
-def test_oracle_denoiser_recovers_clean_latent(plot_dir: Path | None, n_sampling_steps: int | None) -> None:
+def test_oracle_denoiser_recovers_clean_latent(
+    plot_dir: Path | None, n_sampling_steps: int | None, beta_schedule: BetaSchedule
+) -> None:
     """Deterministic DDIM with a perfect denoiser must follow the forward process back to the clean latent (0.1.1).
 
     With the exact noise, the sampler's predicted clean latent is exact at every step, and each
@@ -76,7 +117,7 @@ def test_oracle_denoiser_recovers_clean_latent(plot_dir: Path | None, n_sampling
     torch.manual_seed(0)
     n_diffusion_steps = 200
     clean_latent = build_moving_blob_latent(n_steps=3, height=32, width=32)
-    net = build_oracle_diffusion_net(clean_latent, n_diffusion_steps=n_diffusion_steps)
+    net = build_oracle_diffusion_net(clean_latent, n_diffusion_steps=n_diffusion_steps, beta_schedule=beta_schedule)
     input_latents = torch.randn(1, 1, 2, *clean_latent.shape[-2:])
     sampler = DDIMSampler(net, n_sampling_steps=n_sampling_steps, eta=0.0)
 
@@ -106,14 +147,15 @@ def test_oracle_denoiser_recovers_clean_latent(plot_dir: Path | None, n_sampling
         torch.testing.assert_close(noisy_latent, expected, atol=1e-4, rtol=0)
 
     if plot_dir is not None:
-        suffix = "all_steps" if n_sampling_steps is None else f"{n_sampling_steps}_steps"
+        suffix = ("all_steps" if n_sampling_steps is None else f"{n_sampling_steps}_steps") + f"_{beta_schedule}"
         plot_reverse_chain_errors(chain, clean_latent).savefig(
             plot_dir / f"0.1.1_oracle_reverse_chain_errors_{suffix}.png"
         )
         save_reverse_chain_animation(chain, clean_latent, plot_dir / f"0.1.1_oracle_reverse_chain_{suffix}.gif")
 
 
-def test_oracle_denoiser_with_fresh_noise_recovers_clean_latent() -> None:
+@pytest.mark.parametrize("beta_schedule", BETA_SCHEDULES)
+def test_oracle_denoiser_with_fresh_noise_recovers_clean_latent(beta_schedule: BetaSchedule) -> None:
     """Stochastic DDIM (eta = 1, ancestral DDPM) with a perfect denoiser must still end at the clean latent.
 
     With fresh noise each step the intermediate states no longer follow one fixed noise, but the
@@ -121,7 +163,7 @@ def test_oracle_denoiser_with_fresh_noise_recovers_clean_latent() -> None:
     """
     torch.manual_seed(0)
     clean_latent = build_moving_blob_latent(n_steps=3, height=32, width=32)
-    net = build_oracle_diffusion_net(clean_latent, n_diffusion_steps=200)
+    net = build_oracle_diffusion_net(clean_latent, n_diffusion_steps=200, beta_schedule=beta_schedule)
     input_latents = torch.randn(1, 1, 2, *clean_latent.shape[-2:])
 
     chain = run_reverse_chain(
@@ -217,8 +259,11 @@ def test_gaussian_optimal_denoiser_samples_target_distribution(
 MAX_LAST_STEP_SIGNAL_WEIGHT = 0.02
 
 
+@pytest.mark.parametrize("beta_schedule", BETA_SCHEDULES)
 @pytest.mark.parametrize("n_diffusion_steps", [100, 1000])
-def test_q_sample_variance_matches_schedule(plot_dir: Path | None, n_diffusion_steps: int) -> None:
+def test_q_sample_variance_matches_schedule(
+    plot_dir: Path | None, n_diffusion_steps: int, beta_schedule: BetaSchedule
+) -> None:
     """For unit-variance input, ``q_sample`` at every step must have the variances the schedule implies (0.1.3).
 
     ``x_k = sqrt(alpha_bar_k) * x_0 + sqrt(1 - alpha_bar_k) * noise``, with the noise drawn by
@@ -227,7 +272,7 @@ def test_q_sample_variance_matches_schedule(plot_dir: Path | None, n_diffusion_s
     variance of the remainder (the noise variance) is ``1 - alpha_bar_k``.
     """
     torch.manual_seed(0)
-    net = _build_diffusion_net(n_diffusion_steps=n_diffusion_steps)
+    net = _build_diffusion_net(n_diffusion_steps=n_diffusion_steps, beta_schedule=beta_schedule)
     n_draws = 128 * 128
     clean = torch.randn(n_diffusion_steps, 1, 1, 128, 128)
     noisy = net.q_sample(clean, torch.arange(n_diffusion_steps))
@@ -250,20 +295,21 @@ def test_q_sample_variance_matches_schedule(plot_dir: Path | None, n_diffusion_s
 
     if plot_dir is not None:
         plot_q_sample_statistics(net, signal_weight**2, noise_variance, total_variance).savefig(
-            plot_dir / f"0.1.3_q_sample_statistics_{n_diffusion_steps}_steps.png", dpi=150
+            plot_dir / f"0.1.3_q_sample_statistics_{n_diffusion_steps}_steps_{beta_schedule}.png", dpi=150
         )
         strip_steps = [round(fraction * (n_diffusion_steps - 1)) for fraction in (0, 0.1, 0.25, 0.5, 0.75, 1)]
         field = build_moving_blob_latent(n_steps=1, height=32, width=32)[0, 0, 0]
         plot_noised_field_strip(net, field, strip_steps).savefig(
-            plot_dir / f"0.1.3_noised_field_strip_{n_diffusion_steps}_steps.png", dpi=150
+            plot_dir / f"0.1.3_noised_field_strip_{n_diffusion_steps}_steps_{beta_schedule}.png", dpi=150
         )
 
 
 @pytest.mark.parametrize(
-    "n_diffusion_steps",
+    ("n_diffusion_steps", "beta_schedule"),
     [
         pytest.param(
             100,
+            "linear",
             marks=pytest.mark.xfail(
                 strict=True,
                 reason=(
@@ -273,10 +319,34 @@ def test_q_sample_variance_matches_schedule(plot_dir: Path | None, n_diffusion_s
                 ),
             ),
         ),
-        1000,
+        pytest.param(
+            100,
+            "scaled_linear",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason=(
+                    "With the default beta range (1e-4 to 2e-2) and only 100 steps, alpha_bar at the last step "
+                    "is 0.48, so the last step keeps a signal weight of 0.70 and is not close to N(0, 1)."
+                ),
+            ),
+        ),
+        (1000, "linear"),
+        pytest.param(
+            1000,
+            "scaled_linear",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason=(
+                    "LDCast's schedule (linear in sqrt(beta), 1e-4 to 2e-2, 1000 steps) leaves alpha_bar = 7.3e-4 "
+                    "at the last step, a signal weight of 0.027, above MAX_LAST_STEP_SIGNAL_WEIGHT (0.02). This is "
+                    "a property of the reference schedule (as in Stable Diffusion, see Lin et al. 2024, 'Common "
+                    "diffusion noise schedules and sample steps are flawed'), kept to match LDCast."
+                ),
+            ),
+        ),
     ],
 )
-def test_q_sample_last_step_is_close_to_standard_normal(n_diffusion_steps: int) -> None:
+def test_q_sample_last_step_is_close_to_standard_normal(n_diffusion_steps: int, beta_schedule: BetaSchedule) -> None:
     """At the last diffusion step ``q_sample`` must leave (almost) pure N(0, 1) noise (0.1.3).
 
     For unit-variance input ``x_T`` is N(0, 1) whatever the schedule, so the check is that it is
@@ -285,7 +355,7 @@ def test_q_sample_last_step_is_close_to_standard_normal(n_diffusion_steps: int) 
     sampler, which starts from N(0, 1), start from the right distribution for any data.
     """
     torch.manual_seed(0)
-    net = _build_diffusion_net(n_diffusion_steps=n_diffusion_steps)
+    net = _build_diffusion_net(n_diffusion_steps=n_diffusion_steps, beta_schedule=beta_schedule)
     n_draws = 1000 * 1000
     clean = torch.randn(1, 1, 1, 1000, 1000)
     noisy = net.q_sample(clean, torch.full((1,), n_diffusion_steps - 1, dtype=torch.long)).double()

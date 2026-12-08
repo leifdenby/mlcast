@@ -34,6 +34,11 @@ base config on the CLI. It has breaking changes; see [UPGRADING.md](UPGRADING.md
   history, a blob moving left or right with 50% each (samples must be bimodal), and a shuffled-history control,
   with figures and animations via `--plot-dir`.
   [\#16](https://github.com/mlcast-community/mlcast/pull/16), @leifdenby
+- `DiffusionScheduler(beta_schedule=...)`: `"linear"` (linear in beta, DDPM; the default, unchanged) or
+  `"scaled_linear"` (linear in sqrt(beta), the schedule of LDCast and CompVis latent diffusion, `scaled_linear` in
+  diffusers), overridable in the `latent_diffusion_experiment` config as
+  `stage2.pl_module.diffusion_net.scheduler.beta_schedule`.
+  [\#16](https://github.com/mlcast-community/mlcast/pull/16), @leifdenby
 
 ### Changed
 

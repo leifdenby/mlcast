@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 import fiddle as fdl
+import torch
 
 from mlcast.config import LatentDiffusionTrainingExperiment, latent_diffusion_experiment, validate_config
 from mlcast.config.base import Experiment
@@ -44,3 +45,16 @@ def test_latent_diffusion_experiment_shares_autoencoder_identity() -> None:
     experiment = fdl.build(cfg)
 
     assert experiment.stage1.pl_module.network is experiment.stage2.pl_module.autoencoder
+
+
+def test_latent_diffusion_experiment_beta_schedule_can_be_overridden() -> None:
+    """The noise schedule defaults to linear in beta and can be switched to LDCast's ``scaled_linear``."""
+    cfg = latent_diffusion_experiment.as_buildable()
+    default_net = fdl.build(cfg.stage2.pl_module.diffusion_net)
+    torch.testing.assert_close(default_net.betas, torch.linspace(1e-4, 2e-2, 1000))
+
+    cfg.stage2.pl_module.diffusion_net.scheduler.beta_schedule = "scaled_linear"
+    validate_config(cfg)
+    ldcast_net = fdl.build(cfg.stage2.pl_module.diffusion_net)
+
+    torch.testing.assert_close(ldcast_net.betas, torch.linspace(1e-4**0.5, 2e-2**0.5, 1000) ** 2)
