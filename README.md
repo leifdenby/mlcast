@@ -570,7 +570,11 @@ The latent diffusion model is built from a
   noisy target latent, a diffusion step embedding (sinusoidal), and the
   conditioning context from the conditioner. The U-Net predicts the additive
   noise (`eps` parameterization) that was applied to reach the current
-  diffusion step.
+  diffusion step. It is one implementation of
+  [`BaseDenoiser`](src/mlcast/models/diffusion/denoiser.py), the interface
+  `LatentDiffusionNet` expects of its denoiser
+  (`forward(noisy, diffusion_step_index, context)` returning the predicted
+  noise); other architectures can be used by subclassing it.
 - **DiffusionScheduler** — defines the forward diffusion noise schedule
   (linear in beta by default, or `beta_schedule="scaled_linear"`, linear in
   sqrt(beta) as in LDCast) and provides the pre-computed alpha/beta
