@@ -2,7 +2,11 @@
 
 Scans a Zarr dataset for valid datacube candidates and computes, for each
 one, `nan_count`, `sum`, `mean`, and `frac_wet`, each in O(1) per window
-amortized via a prefix-sum (cumsum) trick. The survivors (those passing
+amortized via a prefix-sum (cumsum) trick. For reflectivity data the
+statistics are by default taken in rain rate (mm/h): each chunk is converted
+with `ReflectivityScaling` (Marshall-Palmer, <= dbz_floor -> 0 mm/h) first,
+so no rain is 0 and `mean` rises with rain from zero; `--stat-units native`
+keeps them in dBZ. The survivors (those passing
 the `max_nan`, stride, and time-continuity filters) are written to a
 sampling index (a parquet file) whose contract is defined in
 `sampling_index_spec`. Downstream, `SourceDataIndexedDataset` reads the index
@@ -45,9 +49,11 @@ from rich.progress import (
 )
 from rich.table import Table
 
+from mlcast.data.normalization import ReflectivityScaling
+
 from ..console import console
 from ..sampling_index_spec import SAMPLING_INDEX_COLUMNS, SamplingParameters, build_schema
-from ..units import default_wet_threshold, detect_data_kind
+from ..units import default_stat_units, default_wet_threshold, detect_data_kind
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -92,8 +98,18 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--wet-threshold",
         type=float,
         default=None,
-        help="Wet-pixel threshold in the same units as the data var. "
-        "If omitted, auto-detected: 0.1 mm/h for rain rate, 7 dBZ for reflectivity.",
+        help="Wet-pixel threshold in the units of the statistics (see --stat-units). "
+        "If omitted: 0.1 mm/h for rain rate (including reflectivity converted to mm/h), "
+        "7 dBZ for reflectivity with --stat-units native.",
+    )
+    parser.add_argument(
+        "--stat-units",
+        choices=["mm/h", "native"],
+        default=None,
+        help="Units of the sum/mean/frac_wet statistics. 'mm/h' converts reflectivity to rain rate "
+        "(Marshall-Palmer, a=200, b=1.6, <= 0 dBZ -> 0 mm/h) before the statistics, so no rain is 0; "
+        "'native' keeps the data's own units (dBZ). If omitted: 'mm/h' for reflectivity, "
+        "'native' for rain-rate data.",
     )
     parser.add_argument(
         "--data-kind",
@@ -223,6 +239,25 @@ def _dominant_time_step(time_diffs: pd.TimedeltaIndex) -> tuple[pd.Timedelta, fl
     return pd.Timedelta(values[i]), counts[i] / len(time_diffs)
 
 
+def _read_chunk(
+    data: zarr.Array,
+    start: int,
+    stop: int,
+    scaling: ReflectivityScaling | None,
+) -> NDArray[np.float32]:
+    """Read frames ``[start, stop)`` as float32, converted to mm/h if `scaling` is given.
+
+    With a `scaling`, reflectivity (dBZ) becomes rain rate via
+    `ReflectivityScaling.reflectivity_to_rainfall_rate`: values at or below its
+    ``dbz_floor`` (e.g. DMI's -32 dBZ "no echo") become exactly 0 mm/h, NaNs
+    stay NaN. Shared by the CPU and the GPU path, so both see the same values.
+    """
+    chunk = np.asarray(data[start:stop, :, :]).astype(np.float32, copy=False)
+    if scaling is not None:
+        chunk = scaling.reflectivity_to_rainfall_rate(chunk)
+    return chunk
+
+
 def _process_chunk(
     time_range: tuple[int, int],
     t_start_idx: int,
@@ -232,6 +267,7 @@ def _process_chunk(
     deltas: tuple[int, int, int],
     steps: tuple[int, int, int],
     valid_start_mask: NDArray[np.bool_],
+    scaling: ReflectivityScaling | None = None,
 ) -> dict[str, NDArray]:
     """Compute the windowed stats for one time chunk's candidate datacubes.
 
@@ -242,10 +278,11 @@ def _process_chunk(
     The three reductions (nan_count, sum, wet_count) are each computed with
     `_strided_window` and freed before the next, keeping peak memory near a
     single windowed array. `valid_start_mask` is a boolean lookup over the
-    filtered time axis (True at gap-free window starts).
+    filtered time axis (True at gap-free window starts). With a `scaling`, the
+    chunk is converted from dBZ to mm/h before any statistic (see `_read_chunk`).
     """
     start_t, end_t = time_range
-    chunk = data[start_t + t_start_idx : end_t + t_start_idx, :, :].astype(np.float32, copy=False)
+    chunk = _read_chunk(data, start_t + t_start_idx, end_t + t_start_idx, scaling)
     dim_lengths = chunk.shape
     # Data axes follow the MLCast source-data spec (§4.3): (time, y=height, x=width).
     Dt, dy, dx = deltas
@@ -474,8 +511,22 @@ def run(args: argparse.Namespace) -> int:
             f"units={var_attrs.get('units')!r})"
         )
 
-    wet_threshold = args.wet_threshold if args.wet_threshold is not None else default_wet_threshold(data_kind)
-    units_str = var_attrs.get("units", "?")
+    stat_units = args.stat_units if args.stat_units is not None else default_stat_units(data_kind)
+    if stat_units == "mm/h" and data_kind != "reflectivity":
+        logger.error("--stat-units mm/h converts reflectivity; this data is already rain rate, use 'native'.")
+        return 1
+    # Reflectivity -> rain rate conversion applied to every chunk (None: keep native units).
+    scaling = ReflectivityScaling() if stat_units == "mm/h" else None
+    if scaling is not None:
+        logger.info(
+            f"Statistics in mm/h: Marshall-Palmer Z = {scaling.a:g} R^{scaling.b:g}, "
+            f"<= {scaling.dbz_floor:g} dBZ -> 0 mm/h"
+        )
+
+    wet_threshold = (
+        args.wet_threshold if args.wet_threshold is not None else default_wet_threshold(data_kind, stat_units)
+    )
+    units_str = "mm/h" if scaling is not None else var_attrs.get("units", "?")
     logger.info(f"Wet-pixel threshold: {wet_threshold} {units_str}")
 
     start_date = pd.to_datetime(args.start_date) if args.start_date else time_array_full[0]
@@ -594,6 +645,10 @@ def run(args: argparse.Namespace) -> int:
         wet_threshold=wet_threshold,
         data_kind=data_kind,
         units=var_attrs.get("units"),
+        stat_units=stat_units,
+        zr_a=scaling.a if scaling is not None else None,
+        zr_b=scaling.b if scaling is not None else None,
+        zr_dbz_floor=scaling.dbz_floor if scaling is not None else None,
     )
     schema = build_schema(metadata)
 
@@ -612,7 +667,7 @@ def run(args: argparse.Namespace) -> int:
     cfg.add_row("Datacube", f"🧊  {Dt} × {w} × {h}   stride {step_T} × {step_X} × {step_Y}")
     cfg.add_row("Valid starts", f"✅  {len(valid_starts_gap):,} gap-free")
     cfg.add_row("Filters", f"🔍  max_nan={max_nan:,}   wet > {wet_threshold:g} {units_str}")
-    cfg.add_row("Data kind", f"💧  {data_kind}")
+    cfg.add_row("Data kind", f"💧  {data_kind}   statistics in {units_str}")
     cfg.add_row("Device", f"⚡  {device_label}")
     if device == "cuda":
         cfg.add_row("Readers", f"🧵  {n_workers} threads")
@@ -660,15 +715,15 @@ def run(args: argparse.Namespace) -> int:
 
             dev = torch.device("cuda")
 
-            def _read_chunk(tp):
+            def _read_gpu_chunk(tp):
+                # Runs in the reader threads, so the mm/h conversion overlaps GPU compute.
                 s0, e0 = int(tp[0]), int(tp[1])
-                arr = np.asarray(data[s0 + t_start_idx : e0 + t_start_idx, :, :], dtype=np.float32)
-                return (s0, e0), arr
+                return (s0, e0), _read_chunk(data, s0 + t_start_idx, e0 + t_start_idx, scaling)
 
             with progress:
                 task = progress.add_task("🔍 Scanning time chunks (GPU)", total=len(t_starts))
                 for time_range, chunk_np in _prefetched(
-                    _read_chunk, t_pairs, lookahead=n_workers + 2, n_workers=max(1, n_workers)
+                    _read_gpu_chunk, t_pairs, lookahead=n_workers + 2, n_workers=max(1, n_workers)
                 ):
                     hits = _sample_stats_gpu.process_chunk(
                         time_range,
@@ -693,6 +748,7 @@ def run(args: argparse.Namespace) -> int:
                 deltas=deltas,
                 steps=steps,
                 valid_start_mask=valid_start_mask,
+                scaling=scaling,
             )
             with progress:
                 task = progress.add_task("🔍 Scanning time chunks", total=len(t_starts))

@@ -90,9 +90,33 @@ def detect_data_kind(attrs: Mapping[str, object]) -> str:
     )
 
 
-def default_wet_threshold(data_kind: str) -> float:
-    """Conventional wet-pixel threshold for a given data kind."""
+def default_wet_threshold(data_kind: str, stat_units: str = "native") -> float:
+    """Conventional wet-pixel threshold for a given data kind and statistics units.
+
+    Parameters
+    ----------
+    data_kind
+        ``'rainrate'`` or ``'reflectivity'``.
+    stat_units
+        ``'native'`` (the data's own units) or ``'mm/h'`` (reflectivity converted
+        to rain rate before the statistics are taken, so the rain-rate threshold
+        applies).
+    """
+    if stat_units == "mm/h":
+        return DEFAULT_WET_THRESHOLD["rainrate"]
+    if stat_units != "native":
+        raise ValueError(f"Unknown stat_units {stat_units!r}")
     try:
         return DEFAULT_WET_THRESHOLD[data_kind]
     except KeyError:
         raise ValueError(f"Unknown data_kind {data_kind!r}") from None
+
+
+def default_stat_units(data_kind: str) -> str:
+    """Units the sampling-index statistics are computed in by default.
+
+    Reflectivity is converted to rain rate (``'mm/h'``), so that no rain is 0
+    and the statistics (and the importance selector's weights) rise with rain
+    intensity from zero; rain-rate data is used as is (``'native'``).
+    """
+    return "mm/h" if data_kind == "reflectivity" else "native"
