@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   init. `SourceDataDataModule` takes per-split `train_selector` and `eval_selector` arguments; the default
   experiment uses importance sampling on train and uniform 10% sampling on val/test.
   [#17](https://github.com/mlcast-community/mlcast/pull/17) @franchg @leifdenby @noralinn
+- (pending upstream) `StridedSelector` (registered as `"strided"`): keeps `n_windows` candidates evenly spaced
+  through the (time-sorted) pool, after an optional `base` selector, so an evaluation subset is fixed and spread
+  across the whole split. `SourceDataDataModule` takes an optional `val_selector` that replaces `eval_selector`
+  for the val split only.
 - (pending upstream) With `fiddler:use_mlflow_logger`, the training process's console output (logging, `print`s, warnings and the
   traceback of a crash) is uploaded to the MLflow run as `logs/console.log`, refreshed every 60 s while training
   runs (`console_upload_interval_seconds` to change it), so the log can be followed in the MLflow UI.
