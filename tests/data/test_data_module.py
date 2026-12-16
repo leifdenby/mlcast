@@ -398,3 +398,25 @@ def test_data_module_val_selector_overrides_eval_selector_for_val_only() -> None
     dm = SourceDataDataModule(dataset_factory=dataset_factory, splits=splits, eval_selector=eval_selector)
     dm.setup()
     assert dm.val_dataset.kwargs["selector"] is eval_selector
+
+
+def test_data_module_fixed_eval_windows_only_on_val_and_test() -> None:
+    dataset_factory = functools.partial(MockDataset, zarr_path="mock.zarr")
+    splits = {
+        "time": {
+            "train": ("2016-01-01", "2021-12-31"),
+            "val": ("2022-01-01", "2022-12-31"),
+            "test": ("2023-01-01", "2023-12-31"),
+        }
+    }
+
+    dm = SourceDataDataModule(dataset_factory=dataset_factory, splits=splits, fixed_eval_windows=True)
+    dm.setup()
+    assert "random_time_offset" not in dm.train_dataset.kwargs
+    assert dm.val_dataset.kwargs["random_time_offset"] is False
+    assert dm.test_dataset.kwargs["random_time_offset"] is False
+
+    # off by default: the factory gets no extra argument
+    dm = SourceDataDataModule(dataset_factory=dataset_factory, splits=splits)
+    dm.setup()
+    assert all("random_time_offset" not in ds.kwargs for ds in (dm.train_dataset, dm.val_dataset, dm.test_dataset))

@@ -293,3 +293,53 @@ def test_random_sampling_dataset_forecast_steps_guard(fp_test_dataset: Path) -> 
             input_steps=0,
             forecast_steps=5,
         )
+
+
+def test_indexed_dataset_without_random_time_offset_starts_at_window_start(
+    fp_test_dataset: Path, mock_csv: str
+) -> None:
+    """With `random_time_offset=False`, a sample shorter than `time_depth` starts at the
+    indexed `t` on every access, without drawing from the dataset's rng."""
+    kwargs = dict(
+        zarr_path=str(fp_test_dataset),
+        index_path=mock_csv,
+        standard_names=["rainfall_flux"],
+        input_steps=2,
+        forecast_steps=1,
+        width=16,
+        height=16,
+    )
+    fixed = SourceDataIndexedDataset(**kwargs, time_depth=8, random_time_offset=False)
+    exact = SourceDataIndexedDataset(**kwargs, time_depth=3)  # steps == time_depth: no offset possible
+
+    class _NoDraws:
+        def integers(self, *args: object, **kwargs: object) -> None:
+            raise AssertionError("random_time_offset=False must not draw a window offset")
+
+    fixed.rng = _NoDraws()
+    for i in range(len(fixed)):
+        for key in ("input", "target"):
+            assert torch.equal(fixed[i][key], exact[i][key])
+
+
+def test_indexed_dataset_random_time_offset_is_default(fp_test_dataset: Path, mock_csv: str) -> None:
+    ds = SourceDataIndexedDataset(
+        zarr_path=str(fp_test_dataset),
+        index_path=mock_csv,
+        standard_names=["rainfall_flux"],
+        input_steps=2,
+        forecast_steps=1,
+        width=16,
+        height=16,
+        time_depth=8,
+    )
+    drawn = []
+
+    class _RecordDraws:
+        def integers(self, low: int, high: int) -> int:
+            drawn.append((low, high))
+            return low + 1
+
+    ds.rng = _RecordDraws()
+    ds[0]
+    assert drawn == [(0, 0 + 8 - 3 + 1)]

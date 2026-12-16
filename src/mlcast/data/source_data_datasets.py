@@ -384,6 +384,12 @@ class SourceDataIndexedDataset(SourceDataDatasetBase):
         ``None`` keeps every candidate.
     selection_seed : int, optional
         Seed for the selector's one-time selection. Default ``42``.
+    random_time_offset : bool, optional
+        If ``True`` (default) and the sample (``input_steps + forecast_steps``)
+        is shorter than ``time_depth``, each sample starts at a random offset
+        within its indexed window, drawn afresh on every access. If ``False``,
+        it always starts at the window's first step, so a sample's data is the
+        same on every access (for a fixed evaluation set).
     """
 
     def __init__(
@@ -403,6 +409,7 @@ class SourceDataIndexedDataset(SourceDataDatasetBase):
         storage_options: dict[str, Any] | None = None,
         selector: CandidateSelector | None = None,
         selection_seed: int = 42,
+        random_time_offset: bool = True,
     ) -> None:
         if subset:
             for key in subset:
@@ -447,6 +454,7 @@ class SourceDataIndexedDataset(SourceDataDatasetBase):
             self.candidates = self.candidates.iloc[selected].reset_index(drop=True)
 
         self.dt = time_depth
+        self.random_time_offset = random_time_offset
 
         if self.steps > self.dt:
             print(f"Warning: requested steps ({self.steps}) > sampled time window ({self.dt})")
@@ -486,7 +494,7 @@ class SourceDataIndexedDataset(SourceDataDatasetBase):
         x_slice = slice(int(x0), int(x0) + self.w)
         y_slice = slice(int(y0), int(y0) + self.h)
 
-        if self.steps < self.dt:
+        if self.random_time_offset and self.steps < self.dt:
             t_start = self.rng.integers(t0, t0 + self.dt - self.steps + 1)
         else:
             t_start = t0

@@ -46,6 +46,11 @@ class SourceDataDataModule(pl.LightningDataModule):
         then applies to test alone). Default ``None`` uses ``eval_selector``.
         Use it to score validation on a fixed subset, e.g. a
         ``StridedSelector`` spread across the val period.
+    fixed_eval_windows : bool, optional
+        If ``True``, the val and test datasets are built with
+        ``random_time_offset=False``, so every val/test sample starts at its
+        indexed window's first step instead of a random offset drawn on every
+        pass. Default ``False`` passes nothing extra to the factory.
     **dataloader_kwargs : Any
         Additional keyword arguments forwarded to ``DataLoader`` (e.g.,
         ``batch_size``, ``num_workers``, ``pin_memory``).
@@ -58,6 +63,7 @@ class SourceDataDataModule(pl.LightningDataModule):
         train_selector: CandidateSelector | None = None,
         eval_selector: CandidateSelector | None = None,
         val_selector: CandidateSelector | None = None,
+        fixed_eval_windows: bool = False,
         **dataloader_kwargs: Any,
     ) -> None:
         super().__init__()
@@ -67,6 +73,7 @@ class SourceDataDataModule(pl.LightningDataModule):
         self.train_selector = train_selector
         self.eval_selector = eval_selector
         self.val_selector = val_selector
+        self.fixed_eval_windows = fixed_eval_windows
         self.dataloader_kwargs = dataloader_kwargs
         validate_splits(self.splits)
 
@@ -154,10 +161,14 @@ class SourceDataDataModule(pl.LightningDataModule):
             if subset is None:
                 setattr(self, f"{split}_dataset", None)
             else:
+                # Only pass `random_time_offset` when asked to, so factories without it keep working.
+                extra = {"random_time_offset": False} if self.fixed_eval_windows and split != "train" else {}
                 setattr(
                     self,
                     f"{split}_dataset",
-                    self.dataset_factory(subset=subset, augment=augment_flags[split], selector=selector_flags[split]),
+                    self.dataset_factory(
+                        subset=subset, augment=augment_flags[split], selector=selector_flags[split], **extra
+                    ),
                 )
 
         logger.info("{}.setup() complete, containing:", self.__class__.__name__)
