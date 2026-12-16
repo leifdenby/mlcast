@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   window's first step, for a fixed evaluation set. `SourceDataDataModule(window_start={"train": ..., "val": ...,
   "test": ...})` sets it per split; splits not in the mapping, and the default `None`, pass nothing to the
   factory, so configs that don't set it (the default experiment, saved configs of earlier runs) behave as before.
+- (pending upstream) `validate_config` contract 5: raises if `trainer.limit_val_batches` or
+  `trainer.limit_test_batches` would score only part of a `StridedSelector` val or test set (its first windows in
+  time). Configs whose `eval_selector` isn't strided are not checked.
 - (pending upstream) With `fiddler:use_mlflow_logger`, the training process's console output (logging, `print`s, warnings and the
   traceback of a crash) is uploaded to the MLflow run as `logs/console.log`, refreshed every 60 s while training
   runs (`console_upload_interval_seconds` to change it), so the log can be followed in the MLflow UI.
