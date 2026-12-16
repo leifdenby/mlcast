@@ -113,6 +113,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   where they do. The `train_loss_epoch` checkpoint saves at epoch end (`save_on_train_epoch_end=True`), so
   mid-epoch validation (`val_check_interval`) no longer crashes the run at its first validation. Only the DMI
   config changes; the default experiment and other configs are unchanged.
+  `val_diagnostics.py` switches back to the October val set (uniform 10%, random window starts) and builds its
+  fixed subsets with `window_start` `"first"` (instead of overwriting the dataset's `dt`), so its checks are
+  unchanged.
 - Checkpoint upload to MLflow could crash training: mlflow.dmidev.org cuts the connection on ~770 MB uploads,
   and Lightning's `MLFlowLogger` lets the error stop the run (a continuation died at its first validation). Upload
   is now opt-in (`use_mlflow_logger(upload_checkpoints=True)`, default off), and the new `ResilientMLFlowLogger`
