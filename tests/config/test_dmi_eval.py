@@ -20,8 +20,9 @@ from mlcast.nowcasting_module import NowcastLightningModule
 
 def test_dmi_config_evaluates_on_fixed_time_spread_val_and_test_sets() -> None:
     """Val and test are each `EVAL_N_WINDOWS` windows strided over their year after the
-    uniform 10% eval selection, at fixed window starts, with seeded val ensemble noise: the
-    same as `val_diagnostics.py --check checkpoints` (2000 windows, seed 0)."""
+    uniform 10% eval selection, starting at their window's first step, with seeded val
+    ensemble noise: the same as `val_diagnostics.py --check checkpoints` (2000 windows,
+    seed 0). Train keeps a random start within its windows."""
     experiment = fdl.build(dmi_500m_10min_convgru_experiment())
 
     eval_selector = experiment.data.eval_selector
@@ -29,7 +30,7 @@ def test_dmi_config_evaluates_on_fixed_time_spread_val_and_test_sets() -> None:
     assert eval_selector.n_windows == EVAL_N_WINDOWS == 2000
     assert isinstance(eval_selector.base, UniformSelector)
     assert eval_selector.base.keep_fraction == 0.1
-    assert experiment.data.fixed_eval_windows is True
+    assert experiment.data.window_start == {"train": "random", "val": "first", "test": "first"}
     assert experiment.pl_module.val_seed == VAL_SEED == 0
     # the whole fixed val and test sets are scored
     assert experiment.trainer.limit_val_batches == 1.0
@@ -100,5 +101,5 @@ def test_dmi_config_eval_settings_survive_yaml_round_trip(tmp_path: Path) -> Non
     assert isinstance(experiment.data.eval_selector, StridedSelector)
     assert experiment.data.eval_selector.n_windows == 2000
     assert experiment.data.eval_selector.base.keep_fraction == 0.1
-    assert experiment.data.fixed_eval_windows is True
+    assert experiment.data.window_start == {"train": "random", "val": "first", "test": "first"}
     assert experiment.pl_module.val_seed == 0

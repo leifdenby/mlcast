@@ -23,9 +23,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - (pending upstream) `StridedSelector` (registered as `"strided"`): keeps `n_windows` candidates evenly spaced
   through the (time-sorted) pool, after an optional `base` selector, so an evaluation subset is fixed and spread
   across the whole split. As `eval_selector` it gives val and test each such a subset.
-- (pending upstream) `SourceDataIndexedDataset(random_time_offset=False)` starts every sample at its indexed
-  window's first step instead of a random offset drawn on every access; `SourceDataDataModule(fixed_eval_windows=True)`
-  sets it for the val and test datasets, so their samples are the same on every pass.
 - (pending upstream) `NowcastLightningModule(val_seed=...)` seeds torch's generators at the start of every
   validation pass (and restores them after), so the ensemble noise, and with a fixed val set the `val_loss`, is
   the same on every pass.
@@ -73,6 +70,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** `SourceDataIndexedDataset` takes `window_start` (`"random"`, `"first"` or `None`, the default),
+  where a sample of `input_steps + forecast_steps` steps starts within its index window of `time_depth` steps.
+  `"random"` is the old behaviour (a random offset, drawn on every access, for training); `"first"` starts at the
+  window's first step (for a fixed evaluation set). With `None`, a sample shorter than its window now raises a
+  `ValueError` at init (at the data module's `setup()`) instead of silently getting a random start, and a sample
+  longer than its window raises whatever `window_start` is (it was a printed warning).
+  `SourceDataDataModule(window_start={"train": ..., "val": ..., "test": ...})` sets it per split; splits not in
+  the mapping, and the default `None`, pass nothing to the factory. The default experiment (6 + 12 steps in 24-step
+  windows) sets `"random"` on all three splits, so its behaviour is unchanged. Any other config with samples
+  shorter than its index windows must now choose, e.g. a run resumed with `--config mlflow:<run>` from a config
+  saved before this change: add `--config "set:data.window_start={'train': 'random', 'val': 'random', 'test':
+  'random'}"` for the old behaviour.
 - **Breaking:** `SourceDataPrecomputedSamplingDataset` is renamed `SourceDataIndexedDataset` and its
   `csv_path` argument is renamed `index_path`. It now reads a parquet sampling index; legacy `.csv` indexes are
   still accepted and used as-is.
@@ -102,12 +111,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `limit_val_batches` batches of the time-sorted val set (1.5–2.5 h of 1 January 2024) with random window offsets
   and ensemble noise, so it couldn't compare runs or checkpoints, and `trainer.test()` ran 15 h on the whole 2025
   split. Its `eval_selector` is now a `StridedSelector` over the uniform 10%, so val and test are each 2000 windows
-  strided across their year (`EVAL_N_WINDOWS`), at fixed window starts and with seeded val noise (`VAL_SEED`): for
-  val, the same windows and seed as `val_diagnostics.py --check checkpoints`, whose `all` column it reproduces.
-  Don't pass `limit_val_batches` or `limit_test_batches`: they would score only the start of the year, and
-  contract 5 refuses it at batch sizes where they do. The `train_loss_epoch` checkpoint saves at epoch end (`save_on_train_epoch_end=True`), so mid-epoch validation (`val_check_interval`)
-  no longer crashes the run at its first validation. `val_diagnostics.py` switches the new val settings off so
-  its checks are unchanged.
+  strided across their year (`EVAL_N_WINDOWS`), with `window_start` `"first"` for val and test (`"random"` for
+  train, as before) and seeded val noise (`VAL_SEED`): for val, the same windows and seed as
+  `val_diagnostics.py --check checkpoints`, whose `all` column it reproduces. Don't pass `limit_val_batches` or
+  `limit_test_batches`: they would score only the start of the year, and contract 5 refuses it at batch sizes
+  where they do. The `train_loss_epoch` checkpoint saves at epoch end (`save_on_train_epoch_end=True`), so
+  mid-epoch validation (`val_check_interval`) no longer crashes the run at its first validation.
+  `val_diagnostics.py` switches back to the October val set (uniform 10%, random window starts) and builds its
+  fixed subsets with `window_start` `"first"`, so its checks are unchanged.
 - Checkpoint upload to MLflow could crash training: mlflow.dmidev.org cuts the connection on ~770 MB uploads,
   and Lightning's `MLFlowLogger` lets the error stop the run (a continuation died at its first validation). Upload
   is now opt-in (`use_mlflow_logger(upload_checkpoints=True)`, default off), and the new `ResilientMLFlowLogger`

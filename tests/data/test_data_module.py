@@ -375,7 +375,8 @@ def test_data_module_injects_train_selector_only_on_train() -> None:
     assert dm.test_dataset.kwargs["selector"] is eval_s
 
 
-def test_data_module_fixed_eval_windows_only_on_val_and_test() -> None:
+def test_data_module_window_start_is_passed_per_split() -> None:
+    """Each split's `window_start` goes to its dataset; splits not in the mapping get none."""
     dataset_factory = functools.partial(MockDataset, zarr_path="mock.zarr")
     splits = {
         "time": {
@@ -385,13 +386,32 @@ def test_data_module_fixed_eval_windows_only_on_val_and_test() -> None:
         }
     }
 
-    dm = SourceDataDataModule(dataset_factory=dataset_factory, splits=splits, fixed_eval_windows=True)
+    dm = SourceDataDataModule(
+        dataset_factory=dataset_factory,
+        splits=splits,
+        window_start={"train": "random", "val": "first", "test": "first"},
+    )
     dm.setup()
-    assert "random_time_offset" not in dm.train_dataset.kwargs
-    assert dm.val_dataset.kwargs["random_time_offset"] is False
-    assert dm.test_dataset.kwargs["random_time_offset"] is False
+    assert dm.train_dataset.kwargs["window_start"] == "random"
+    assert dm.val_dataset.kwargs["window_start"] == "first"
+    assert dm.test_dataset.kwargs["window_start"] == "first"
 
-    # off by default: the factory gets no extra argument
+    dm = SourceDataDataModule(dataset_factory=dataset_factory, splits=splits, window_start={"val": "first"})
+    dm.setup()
+    assert "window_start" not in dm.train_dataset.kwargs
+    assert dm.val_dataset.kwargs["window_start"] == "first"
+    assert "window_start" not in dm.test_dataset.kwargs
+
+    # unset by default: the factory gets no extra argument
     dm = SourceDataDataModule(dataset_factory=dataset_factory, splits=splits)
     dm.setup()
-    assert all("random_time_offset" not in ds.kwargs for ds in (dm.train_dataset, dm.val_dataset, dm.test_dataset))
+    assert all("window_start" not in ds.kwargs for ds in (dm.train_dataset, dm.val_dataset, dm.test_dataset))
+
+
+def test_data_module_window_start_rejects_unknown_split() -> None:
+    with pytest.raises(ValueError, match="window_start has keys"):
+        SourceDataDataModule(
+            dataset_factory=functools.partial(MockDataset, zarr_path="mock.zarr"),
+            splits={"time": {"train": 0.5, "val": 0.2, "test": 0.3}},
+            window_start={"validation": "first"},
+        )

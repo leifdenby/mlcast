@@ -7,13 +7,14 @@ ensemble noise. This script measures what that val subset covers and how noisy
 its loss is, and scores checkpoints on a fixed, time-spread val subset instead.
 
 The DMI config now validates on that fixed subset itself (a strided
-``eval_selector``, ``fixed_eval_windows`` and ``val_seed`` in
+``eval_selector``, ``window_start`` "first" for val and ``val_seed`` in
 ``mlcast.config.dmi``), so a run's logged ``val_loss`` equals the ``all``
 column of ``--check checkpoints`` (with the default ``--n-windows`` and
-``--seed``). ``build_config`` here switches those three back off (the
-uniform 10% under the strided selector), so ``coverage`` and ``noise`` still describe the
-October behaviour and ``checkpoints``/``bins`` draw their subsets from the
-whole val set, as before.
+``--seed``). ``build_config`` here switches those back to the October val set
+(the uniform 10%, ``window_start`` "random", unseeded noise), so ``coverage``
+and ``noise`` still describe the October behaviour; ``noise`` (its ``fixed``
+mode), ``checkpoints`` and ``bins`` build their val set with ``window_start``
+"first" and draw their subsets from the whole val set, as before.
 
 Four checks, selected with ``--check``:
 
@@ -185,11 +186,31 @@ def build_config(args: argparse.Namespace) -> fdl.Config:
     if args.num_workers is not None:
         cfg.data.num_workers = args.num_workers
     # Back to the October val set (the eval selector's uniform 10% under the strided
-    # selector, random window offsets and noise): the checks below select, fix and seed
-    # their own subsets from it.
+    # selector, random window starts, unseeded noise): the checks below select, fix and
+    # seed their own subsets from it.
     cfg.data.eval_selector = cfg.data.eval_selector.base
-    cfg.data.fixed_eval_windows = False
+    with_val_window_start(cfg, "random")
     cfg.pl_module.val_seed = None
+    return cfg
+
+
+def with_val_window_start(cfg: fdl.Config, window_start: str) -> fdl.Config:
+    """Set where val samples start in their index windows (a fiddler; returns ``cfg``).
+
+    Parameters
+    ----------
+    cfg : fdl.Config
+        Experiment config, changed in place.
+    window_start : {"random", "first"}
+        ``"random"``: a random offset drawn on every access, as in the October
+        runs; ``"first"``: the window's first step, for fixed windows.
+
+    Returns
+    -------
+    fdl.Config
+        ``cfg``, for chaining.
+    """
+    cfg.data.window_start = {**(cfg.data.window_start or {}), "val": window_start}
     return cfg
 
 
@@ -317,15 +338,6 @@ def score(
     return float(metrics["val_loss"])
 
 
-def fix_windows(dataset) -> None:
-    """Make every window start at its candidate's ``t`` instead of a random offset.
-
-    ``__getitem__`` only draws a random start when ``steps < dt``, so setting
-    ``dt`` to ``steps`` pins ``t_start = t0``.
-    """
-    dataset.dt = dataset.steps
-
-
 def check_coverage(args: argparse.Namespace) -> None:
     """Print what the val windows (and the first ``--head-sizes`` of them) cover."""
     cfg = build_config(args)
@@ -360,13 +372,12 @@ def check_noise(args: argparse.Namespace) -> dict[str, np.ndarray]:
         sys.exit("--check noise takes exactly one --checkpoint")
     ckpt = args.checkpoint[0]
     cfg = build_config(args)
-    dm = fdl.build(cfg.data)
 
     results = {}
     for mode in ("as-training", "fixed"):
-        dm.setup("validate")  # fresh dataset each mode, so fix_windows doesn't leak
-        if mode == "fixed":
-            fix_windows(dm.val_dataset)
+        mode_cfg = with_val_window_start(copy.deepcopy(cfg), "random" if mode == "as-training" else "first")
+        dm = fdl.build(mode_cfg.data)
+        dm.setup("validate")
         loader = val_loader(dm, dm.val_dataset)
         losses = []
         for i in range(args.repeats):
@@ -419,11 +430,10 @@ def check_checkpoints(args: argparse.Namespace) -> pd.DataFrame:
     always-dry), with the loss over all uniform windows, per quantile bin of
     their index ``mean`` (dry to wet), and over the trainlike windows.
     """
-    cfg = build_config(args)
+    cfg = with_val_window_start(build_config(args), "first")
     dm = fdl.build(cfg.data)
     dm.setup("validate")
     val = dm.val_dataset
-    fix_windows(val)
     trainlike = copy.copy(val)
     trainlike.candidates = select_trainlike(dm, val.candidates, seed=args.seed)
     for name, ds in (("uniform", val), ("trainlike", trainlike)):
@@ -544,11 +554,10 @@ def check_bins(args: argparse.Namespace) -> pd.DataFrame:
         Columns ``forecast``, ``run_id``, ``global_step``, ``bin``, ``lower``,
         ``upper``, ``n_windows`` and ``val_loss``.
     """
-    cfg = build_config(args)
+    cfg = with_val_window_start(build_config(args), "first")
     dm = fdl.build(cfg.data)
     dm.setup("validate")
     val = dm.val_dataset
-    fix_windows(val)
     # the dataset loads only the index's `mean` statistic (see `_load_sampling_index`)
     bins = build_intensity_bins(val.candidates["mean"].to_numpy(dtype=float), args.bin_edges, args.per_bin)
     for label, _, _, pos in bins:

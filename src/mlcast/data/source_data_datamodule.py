@@ -43,11 +43,13 @@ class SourceDataDataModule(pl.LightningDataModule):
         sampling on ``train_selector`` so val/test stay representative. A
         ``StridedSelector`` as ``eval_selector`` gives val and test each a fixed
         subset spread across its period.
-    fixed_eval_windows : bool, optional
-        If ``True``, the val and test datasets are built with
-        ``random_time_offset=False``, so every val/test sample starts at its
-        indexed window's first step instead of a random offset drawn on every
-        pass. Default ``False`` passes nothing extra to the factory.
+    window_start : dict of {str: str} or None, optional
+        Per-split ``window_start`` passed to the factory, like ``augment``:
+        where a sample shorter than its index window starts in it, e.g.
+        ``{"train": "random", "val": "first", "test": "first"}`` (see
+        :class:`~mlcast.data.source_data_datasets.SourceDataIndexedDataset`).
+        Splits missing from the mapping, and the default ``None``, pass nothing,
+        so factories without the argument keep working.
     **dataloader_kwargs : Any
         Additional keyword arguments forwarded to ``DataLoader`` (e.g.,
         ``batch_size``, ``num_workers``, ``pin_memory``).
@@ -59,7 +61,7 @@ class SourceDataDataModule(pl.LightningDataModule):
         splits: dict[str, dict[str, Any]],
         train_selector: CandidateSelector | None = None,
         eval_selector: CandidateSelector | None = None,
-        fixed_eval_windows: bool = False,
+        window_start: dict[str, str] | None = None,
         **dataloader_kwargs: Any,
     ) -> None:
         super().__init__()
@@ -68,7 +70,10 @@ class SourceDataDataModule(pl.LightningDataModule):
         self.splits = normalize_splits(splits)
         self.train_selector = train_selector
         self.eval_selector = eval_selector
-        self.fixed_eval_windows = fixed_eval_windows
+        unknown = set(window_start or {}) - {"train", "val", "test"}
+        if unknown:
+            raise ValueError(f"window_start has keys {sorted(unknown)}; only 'train', 'val' and 'test' are allowed.")
+        self.window_start = dict(window_start or {})
         self.dataloader_kwargs = dataloader_kwargs
         validate_splits(self.splits)
 
@@ -152,8 +157,8 @@ class SourceDataDataModule(pl.LightningDataModule):
             if subset is None:
                 setattr(self, f"{split}_dataset", None)
             else:
-                # Only pass `random_time_offset` when asked to, so factories without it keep working.
-                extra = {"random_time_offset": False} if self.fixed_eval_windows and split != "train" else {}
+                # Only pass `window_start` when set, so factories without it keep working.
+                extra = {"window_start": self.window_start[split]} if split in self.window_start else {}
                 setattr(
                     self,
                     f"{split}_dataset",

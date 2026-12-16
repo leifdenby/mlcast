@@ -80,6 +80,7 @@ def test_indexed_sampling_dataset_parquet(fp_test_dataset: Path, mock_parquet: s
         width=16,
         height=16,
         return_mask=True,
+        window_start="random",
     )
 
     assert len(ds) == 3  # all candidates, as-is
@@ -100,6 +101,7 @@ def test_indexed_importance_selection_is_fixed_and_keeps_extremes(fp_test_datase
         height=16,
         selector=ImportanceSelector(),
         selection_seed=0,
+        window_start="random",
     )
     ds = SourceDataIndexedDataset(**kwargs)
 
@@ -123,6 +125,7 @@ def test_indexed_importance_selector_requires_mean_column(fp_test_dataset: Path,
             width=16,
             height=16,
             selector=ImportanceSelector(),
+            window_start="random",
         )
 
 
@@ -137,6 +140,7 @@ def test_indexed_uniform_selector_works_on_csv(fp_test_dataset: Path, mock_csv: 
         width=16,
         height=16,
         selector=UniformSelector(keep_fraction=1.0),
+        window_start="random",
     )
     assert len(ds) == 3  # keep_fraction=1.0 -> the whole (3-row) index
 
@@ -154,6 +158,7 @@ def test_indexed_sampling_dataset(fp_test_dataset: Path, mock_csv: str) -> None:
         width=16,
         height=16,
         return_mask=True,
+        window_start="random",
     )
 
     assert len(ds) == 3
@@ -295,10 +300,8 @@ def test_random_sampling_dataset_forecast_steps_guard(fp_test_dataset: Path) -> 
         )
 
 
-def test_indexed_dataset_without_random_time_offset_starts_at_window_start(
-    fp_test_dataset: Path, mock_csv: str
-) -> None:
-    """With `random_time_offset=False`, a sample shorter than `time_depth` starts at the
+def test_indexed_dataset_window_start_first_starts_at_window_start(fp_test_dataset: Path, mock_csv: str) -> None:
+    """With `window_start="first"`, a sample shorter than `time_depth` starts at the
     indexed `t` on every access, without drawing from the dataset's rng."""
     kwargs = dict(
         zarr_path=str(fp_test_dataset),
@@ -309,12 +312,12 @@ def test_indexed_dataset_without_random_time_offset_starts_at_window_start(
         width=16,
         height=16,
     )
-    fixed = SourceDataIndexedDataset(**kwargs, time_depth=8, random_time_offset=False)
-    exact = SourceDataIndexedDataset(**kwargs, time_depth=3)  # steps == time_depth: no offset possible
+    fixed = SourceDataIndexedDataset(**kwargs, time_depth=8, window_start="first")
+    exact = SourceDataIndexedDataset(**kwargs, time_depth=3)  # steps == time_depth: no choice to make
 
     class _NoDraws:
         def integers(self, *args: object, **kwargs: object) -> None:
-            raise AssertionError("random_time_offset=False must not draw a window offset")
+            raise AssertionError('window_start="first" must not draw a window offset')
 
     fixed.rng = _NoDraws()
     for i in range(len(fixed)):
@@ -322,7 +325,8 @@ def test_indexed_dataset_without_random_time_offset_starts_at_window_start(
             assert torch.equal(fixed[i][key], exact[i][key])
 
 
-def test_indexed_dataset_random_time_offset_is_default(fp_test_dataset: Path, mock_csv: str) -> None:
+def test_indexed_dataset_window_start_random_draws_an_offset(fp_test_dataset: Path, mock_csv: str) -> None:
+    """With `window_start="random"`, each access draws the start within the window."""
     ds = SourceDataIndexedDataset(
         zarr_path=str(fp_test_dataset),
         index_path=mock_csv,
@@ -332,6 +336,7 @@ def test_indexed_dataset_random_time_offset_is_default(fp_test_dataset: Path, mo
         width=16,
         height=16,
         time_depth=8,
+        window_start="random",
     )
     drawn = []
 
@@ -343,3 +348,73 @@ def test_indexed_dataset_random_time_offset_is_default(fp_test_dataset: Path, mo
     ds.rng = _RecordDraws()
     ds[0]
     assert drawn == [(0, 0 + 8 - 3 + 1)]
+
+
+@pytest.mark.parametrize("window_start", [None, "random", "first"])
+def test_indexed_dataset_window_start_any_value_when_sample_fills_window(
+    fp_test_dataset: Path, mock_csv: str, window_start: str | None
+) -> None:
+    """A sample exactly `time_depth` long needs no choice, and none of the values changes it."""
+    ds = SourceDataIndexedDataset(
+        zarr_path=str(fp_test_dataset),
+        index_path=mock_csv,
+        standard_names=["rainfall_flux"],
+        input_steps=2,
+        forecast_steps=1,
+        width=16,
+        height=16,
+        time_depth=3,
+        window_start=window_start,
+    )
+
+    class _NoDraws:
+        def integers(self, *args: object, **kwargs: object) -> None:
+            raise AssertionError("a sample that fills its window must not draw an offset")
+
+    ds.rng = _NoDraws()
+    ds[0]
+
+
+def test_indexed_dataset_short_sample_requires_window_start(mock_csv: str) -> None:
+    """A sample shorter than `time_depth` without `window_start` fails at init, naming
+    both lengths and the two options (before any data is opened)."""
+    with pytest.raises(ValueError) as excinfo:
+        SourceDataIndexedDataset(
+            zarr_path="does-not-exist.zarr",
+            index_path=mock_csv,
+            standard_names=["rainfall_flux"],
+            input_steps=6,
+            forecast_steps=12,
+            time_depth=24,
+        )
+    message = str(excinfo.value)
+    for part in ("18", "24", '"random"', '"first"'):
+        assert part in message
+
+
+@pytest.mark.parametrize("window_start", [None, "random", "first"])
+def test_indexed_dataset_sample_longer_than_window_raises(mock_csv: str, window_start: str | None) -> None:
+    """A sample longer than `time_depth` fails whatever `window_start` is."""
+    with pytest.raises(ValueError, match="doesn't fit"):
+        SourceDataIndexedDataset(
+            zarr_path="does-not-exist.zarr",
+            index_path=mock_csv,
+            standard_names=["rainfall_flux"],
+            input_steps=6,
+            forecast_steps=18,
+            time_depth=12,
+            window_start=window_start,
+        )
+
+
+def test_indexed_dataset_rejects_unknown_window_start(mock_csv: str) -> None:
+    with pytest.raises(ValueError, match="window_start must be one of"):
+        SourceDataIndexedDataset(
+            zarr_path="does-not-exist.zarr",
+            index_path=mock_csv,
+            standard_names=["rainfall_flux"],
+            input_steps=2,
+            forecast_steps=1,
+            time_depth=8,
+            window_start="last",
+        )

@@ -54,15 +54,15 @@ def dmi_500m_10min_convgru_experiment() -> fdl.Config[Experiment]:
     - fixed, time-spread val and test sets: the eval selector keeps
       `EVAL_N_WINDOWS` windows strided across each split's year (after the
       default uniform 10% eval selection), each sample starting at its
-      indexed window's first step, with the val ensemble noise seeded by
-      `VAL_SEED` -- so the logged `val_loss` is the same on every pass and
-      comparable between runs and checkpoints (the default scores the first
-      `limit_val_batches` batches of the time-sorted val set, i.e. the first
-      hours of 1 January, with random window offsets and noise), and
-      `trainer.test()` scores 2000 windows over 2025 instead of the whole
-      split (15 h). Don't set `limit_val_batches` or `limit_test_batches`:
-      they would score only the start of the year (`validate_config`
-      contract 5 refuses it);
+      indexed window's first step (`window_start` "first"; train keeps a
+      random start), with the val ensemble noise seeded by `VAL_SEED` -- so
+      the logged `val_loss` is the same on every pass and comparable between
+      runs and checkpoints (the default scores the first `limit_val_batches`
+      batches of the time-sorted val set, i.e. the first hours of
+      1 January, with random window offsets and noise), and `trainer.test()`
+      scores 2000 windows over 2025 instead of the whole split (15 h). Don't
+      set `limit_val_batches` or `limit_test_batches`: they would score only
+      the start of the year (`validate_config` contract 5 refuses it);
     - `save_on_train_epoch_end=True` on the `train_loss_epoch` checkpoint,
       which otherwise runs after every validation and, with mid-epoch
       validation (`val_check_interval`), fails because `train_loss_epoch`
@@ -123,7 +123,10 @@ def dmi_500m_10min_convgru_experiment() -> fdl.Config[Experiment]:
     # then strided over each split's year. Score the whole set each time: don't set
     # `limit_val_batches`/`limit_test_batches`, or only the start of the year is scored.
     cfg.data.eval_selector = fdl.Config(StridedSelector, n_windows=EVAL_N_WINDOWS, base=cfg.data.eval_selector)
-    cfg.data.fixed_eval_windows = True
+    # Samples (6 + forecast_steps) can be shorter than the index's 24-step windows (B0
+    # trained with 12 forecast steps): train draws a random start in the window on every
+    # access, val and test start at its first step, so their samples are fixed.
+    cfg.data.window_start = {"train": "random", "val": "first", "test": "first"}
     cfg.pl_module.val_seed = VAL_SEED
 
     # callbacks[1] is the base config's ModelCheckpoint(monitor="train_loss_epoch"). Unset,

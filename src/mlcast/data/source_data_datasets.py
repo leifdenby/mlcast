@@ -8,7 +8,7 @@ import time
 import warnings
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 import cf_xarray  # noqa: F401
 import numpy as np
@@ -342,6 +342,43 @@ class SourceDataDatasetBase(Dataset, ABC):
     def __getitem__(self, idx: int) -> DatasetSample: ...
 
 
+WINDOW_START_OPTIONS = (None, "random", "first")
+
+
+def check_window_start(steps: int, time_depth: int, window_start: str | None) -> None:
+    """Check that a sample of ``steps`` steps can be placed in a ``time_depth``-step index window.
+
+    Parameters
+    ----------
+    steps : int
+        Sample length, ``input_steps + forecast_steps``.
+    time_depth : int
+        Length of the index's windows.
+    window_start : {"random", "first"} or None
+        Where the sample starts in its window (see :class:`SourceDataIndexedDataset`).
+
+    Raises
+    ------
+    ValueError
+        If ``window_start`` is not an allowed value, the sample is longer than
+        the window, or it is shorter while ``window_start`` is ``None``.
+    """
+    if window_start not in WINDOW_START_OPTIONS:
+        raise ValueError(f"window_start must be one of {WINDOW_START_OPTIONS}, got {window_start!r}")
+    if steps > time_depth:
+        raise ValueError(
+            f"A sample of input_steps + forecast_steps = {steps} steps doesn't fit in the index's "
+            f"time_depth = {time_depth}-step windows."
+        )
+    if steps < time_depth and window_start is None:
+        raise ValueError(
+            f"A sample of input_steps + forecast_steps = {steps} steps is shorter than the index's "
+            f"time_depth = {time_depth}-step windows, so where it starts in its window must be chosen: "
+            'window_start="random" (a random offset on every access, for training) or window_start="first" '
+            "(the window's first step, for a fixed evaluation set)."
+        )
+
+
 class SourceDataIndexedDataset(SourceDataDatasetBase):
     """PyTorch dataset yielding Zarr crops at locations read from a precomputed index.
 
@@ -384,12 +421,20 @@ class SourceDataIndexedDataset(SourceDataDatasetBase):
         ``None`` keeps every candidate.
     selection_seed : int, optional
         Seed for the selector's one-time selection. Default ``42``.
-    random_time_offset : bool, optional
-        If ``True`` (default) and the sample (``input_steps + forecast_steps``)
-        is shorter than ``time_depth``, each sample starts at a random offset
-        within its indexed window, drawn afresh on every access. If ``False``,
-        it always starts at the window's first step, so a sample's data is the
-        same on every access (for a fixed evaluation set).
+    window_start : {"random", "first"} or None, optional
+        Where a sample (``input_steps + forecast_steps`` steps) starts within
+        its indexed window of ``time_depth`` steps, when it is shorter than the
+        window. ``"random"``: at a random offset, drawn afresh on every access
+        (for training). ``"first"``: always at the window's first step, so a
+        sample's data is the same on every access (for a fixed evaluation set).
+        Default ``None`` requires the sample to fill the window exactly.
+
+    Raises
+    ------
+    ValueError
+        If the sample is longer than ``time_depth``, or shorter than it while
+        ``window_start`` is ``None``, or ``window_start`` is not one of the
+        values above.
     """
 
     def __init__(
@@ -409,8 +454,12 @@ class SourceDataIndexedDataset(SourceDataDatasetBase):
         storage_options: dict[str, Any] | None = None,
         selector: CandidateSelector | None = None,
         selection_seed: int = 42,
-        random_time_offset: bool = True,
+        window_start: Literal["random", "first"] | None = None,
     ) -> None:
+        # Checked before the (possibly large) index is read. Step counts below 1 are
+        # reported by the base class instead.
+        if input_steps >= 1 and forecast_steps >= 1:
+            check_window_start(input_steps + forecast_steps, time_depth, window_start)
         if subset:
             for key in subset:
                 if key != "time":
@@ -454,10 +503,7 @@ class SourceDataIndexedDataset(SourceDataDatasetBase):
             self.candidates = self.candidates.iloc[selected].reset_index(drop=True)
 
         self.dt = time_depth
-        self.random_time_offset = random_time_offset
-
-        if self.steps > self.dt:
-            print(f"Warning: requested steps ({self.steps}) > sampled time window ({self.dt})")
+        self.window_start = window_start
 
         # Close the store: metadata has been extracted into plain attributes above.
         # Each DataLoader worker will reopen it via the `ds` property in its own
@@ -494,7 +540,7 @@ class SourceDataIndexedDataset(SourceDataDatasetBase):
         x_slice = slice(int(x0), int(x0) + self.w)
         y_slice = slice(int(y0), int(y0) + self.h)
 
-        if self.random_time_offset and self.steps < self.dt:
+        if self.window_start == "random" and self.steps < self.dt:
             t_start = self.rng.integers(t0, t0 + self.dt - self.steps + 1)
         else:
             t_start = t0

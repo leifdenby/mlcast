@@ -384,6 +384,14 @@ scheme by subclassing `CandidateSelector`, decorating it with
 `@register_selector("name")`, and selecting it from a config via
 `get_selector("name", ...)`.
 
+A sample (`input_steps + forecast_steps` steps) may be shorter than the
+index's `time_depth`; then the config must say where in its window it
+starts, per split, with the data module's `window_start`: `"random"` (a
+random offset, drawn on every access, for training) or `"first"` (the
+window's first step, for a fixed evaluation set). The default config sets
+`"random"` on every split; without a choice, the dataset raises at
+`setup()`.
+
 ## Project Structure
 
 ```

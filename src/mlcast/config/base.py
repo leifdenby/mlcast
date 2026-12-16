@@ -87,6 +87,9 @@ def training_experiment() -> Experiment:
         splits={"time": {"train": 0.70, "val": 0.15, "test": 0.15}},
         train_selector=ImportanceSelector(),
         eval_selector=UniformSelector(keep_fraction=0.1),
+        # 6 + 12 steps per sample in the index's 24-step windows: each sample starts at a
+        # random offset in its window, redrawn on every access, on every split.
+        window_start={"train": "random", "val": "random", "test": "random"},
         batch_size=16,
         num_workers=8,
         pin_memory=True,

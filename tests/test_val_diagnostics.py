@@ -74,16 +74,10 @@ def test_quantile_bins_with_ties_are_balanced():
     assert [len(b) for b in bins] == [5, 5]
 
 
-class _FakeDataset:
-    def __init__(self, steps, dt):
-        self.steps, self.dt = steps, dt
-
-
-def test_fix_windows_pins_window_start():
-    ds = _FakeDataset(steps=18, dt=24)
-    vd.fix_windows(ds)
-    # `__getitem__` draws a random start only when steps < dt
-    assert not ds.steps < ds.dt
+def test_with_val_window_start_changes_val_only() -> None:
+    cfg = vd.build_config(vd.parse_args(["--check", "coverage"]))
+    vd.with_val_window_start(cfg, "first")
+    assert cfg.data.window_start == {"train": "random", "val": "first", "test": "first"}
 
 
 def test_persistence_repeats_last_frame_for_every_lead_and_member():
@@ -226,7 +220,7 @@ def tiny_cfg(fp_test_dataset: Path, tmp_path: Path):
     f.zarr_path = str(fp_test_dataset.absolute())
     f.index_path = str(index_path)
     f.standard_names = ["rainfall_flux"]
-    f.input_steps, f.forecast_steps, f.time_depth = 2, 2, 4
+    f.input_steps, f.forecast_steps, f.time_depth = 2, 2, 6
     f.width = f.height = 32
     cfg.data.splits = {
         "time": {
@@ -314,14 +308,14 @@ def test_build_config_restores_the_october_val_set() -> None:
     cfg = vd.build_config(vd.parse_args(["--check", "coverage"]))
     assert cfg.data.eval_selector.__fn_or_cls__ is UniformSelector
     assert cfg.data.eval_selector.keep_fraction == 0.1
-    assert cfg.data.fixed_eval_windows is False
+    assert cfg.data.window_start["val"] == "random"
     assert cfg.pl_module.val_seed is None
 
 
 def test_training_val_matches_check_checkpoints_all_column(tiny_cfg: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
     """A training run's validation with the DMI config's settings (a strided eval selector
-    over the uniform one, `fixed_eval_windows`, `val_seed`) scores the same windows, and
-    gets the same `val_loss`, as the `all` column of `--check checkpoints`."""
+    over the uniform one, `window_start` "first" for val, `val_seed`) scores the same windows,
+    and gets the same `val_loss`, as the `all` column of `--check checkpoints`."""
     cfg, ckpt = tiny_cfg
     n_windows, seed = 6, 0
     monkeypatch.setattr(vd, "build_config", lambda args: cfg)
@@ -333,18 +327,19 @@ def test_training_val_matches_check_checkpoints_all_column(tiny_cfg: tuple, monk
     )
 
     # what `--check checkpoints` scores as "all"
-    dm = fdl.build(cfg.data)
+    dm = fdl.build(vd.with_val_window_start(copy.deepcopy(cfg), "first").data)
     dm.setup("validate")
     script_times = vd.window_start_times(dm.val_dataset)[vd.strided_positions(len(dm.val_dataset), n_windows)]
 
     # the DMI config's validation, as a training run does it
     train_cfg = copy.deepcopy(cfg)
     train_cfg.data.eval_selector = fdl.Config(StridedSelector, n_windows=n_windows, base=train_cfg.data.eval_selector)
-    train_cfg.data.fixed_eval_windows = True
+    train_cfg.data.window_start = {"train": "random", "val": "first", "test": "first"}
     train_cfg.pl_module.val_seed = seed
     train_dm = fdl.build(train_cfg.data)
     train_dm.setup("validate")
-    assert train_dm.val_dataset.random_time_offset is False
+    assert train_dm.val_dataset.window_start == "first"
+    assert train_dm.val_dataset.steps < train_dm.val_dataset.dt  # so the window start matters
     assert list(vd.window_start_times(train_dm.val_dataset)) == list(script_times)
 
     module = fdl.build(train_cfg.pl_module)
