@@ -118,3 +118,53 @@ def get_selector(name: str, **kwargs) -> CandidateSelector:
     except KeyError:
         raise ValueError(f"Unknown selector {name!r}; available: {sorted(SELECTOR_REGISTRY)}") from None
     return cls(**kwargs)
+
+
+def strided_positions(n_total: int, n_windows: int) -> np.ndarray:
+    """Return up to ``n_windows`` positions spread evenly over ``range(n_total)``.
+
+    Parameters
+    ----------
+    n_total : int
+        Number of candidates to choose from. With candidates sorted by time,
+        evenly spaced positions are spread across the whole period.
+    n_windows : int
+        Number of positions wanted; capped at ``n_total``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Strictly increasing integer positions, first and last included.
+    """
+    n = min(n_windows, n_total)
+    return np.unique(np.linspace(0, n_total - 1, n).round().astype(int))
+
+
+@register_selector("strided")
+class StridedSelector(CandidateSelector):
+    """Keep ``n_windows`` candidates evenly spaced through the pool, after an optional base selector.
+
+    The dataset sorts its candidates by time, so the kept windows are spread
+    across the whole split rather than bunched at its start. The choice uses no
+    randomness of its own (only ``base`` draws from ``rng``), so the same pool
+    always gives the same windows: a fixed, time-spread evaluation subset.
+
+    Parameters
+    ----------
+    n_windows : int
+        Number of candidates to keep; all are kept when the pool is smaller.
+    base : CandidateSelector or None, optional
+        Selector applied first (e.g. ``UniformSelector(keep_fraction=0.1)``),
+        whose kept rows are then strided. ``None`` (default) strides the whole
+        pool.
+    """
+
+    def __init__(self, n_windows: int, base: CandidateSelector | None = None) -> None:
+        if n_windows < 1:
+            raise ValueError(f"n_windows must be at least 1, got {n_windows}")
+        self.n_windows = n_windows
+        self.base = base
+
+    def select(self, candidates: pd.DataFrame, rng: np.random.Generator) -> np.ndarray:
+        kept = np.arange(len(candidates)) if self.base is None else np.asarray(self.base.select(candidates, rng))
+        return kept[strided_positions(len(kept), self.n_windows)]
