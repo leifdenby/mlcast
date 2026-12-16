@@ -89,3 +89,48 @@ def test_registry_lookup_and_unknown() -> None:
     assert isinstance(get_selector("uniform"), UniformSelector)
     with pytest.raises(ValueError, match="Unknown selector"):
         get_selector("does-not-exist")
+
+
+def _dbz_pool() -> pd.DataFrame:
+    """Pool of window means in dBZ: no echo (-32), near-dry (-20, -5) and rain (0.5, 10)."""
+    mean = np.repeat([-32.0, -20.0, -5.0, 0.5, 10.0], 2000)
+    return pd.DataFrame({"t": np.arange(len(mean)), "x": 0, "y": 0, "mean": mean})
+
+
+def test_importance_default_weights_unchanged() -> None:
+    # offset=0 is the original mm/h formula, NaN floored to q_min
+    stat = np.array([0.0, 0.01, 1.0, 20.0, np.nan])
+    expected = 1e-4 + 0.1 * (1.0 - np.exp(-np.nan_to_num(stat, nan=0.0) / 1.0))
+    np.testing.assert_array_equal(ImportanceSelector().weights(stat), expected)
+
+
+def test_importance_default_drops_every_negative_dbz_window() -> None:
+    # the mm/h default on dBZ data never keeps a window with a mean below 0 dBZ
+    pool = _dbz_pool()
+    kept_mean = pool["mean"].to_numpy()[ImportanceSelector().select(pool, np.random.default_rng(0))]
+    assert len(kept_mean) > 0 and kept_mean.min() > 0.0
+
+
+def test_importance_offset_keeps_dry_and_near_dry_dbz_windows() -> None:
+    pool = _dbz_pool()
+    selector = ImportanceSelector(offset=-32.0, scale=10.0, q_min=0.01)
+    kept_mean = pool["mean"].to_numpy()[selector.select(pool, np.random.default_rng(0))]
+    counts = {m: int((kept_mean == m).sum()) for m in np.unique(pool["mean"])}
+    # every intensity is represented, and the keep rate rises with the mean
+    assert all(c > 0 for c in counts.values())
+    assert counts[-32.0] < counts[-20.0] < counts[-5.0] < counts[10.0]
+    # at the no-echo value (and for a missing statistic) the weight is the floor q_min
+    assert selector.weights(np.array([-32.0, np.nan])) == pytest.approx([0.01, 0.01])
+
+
+def test_importance_offset_is_a_shift_of_the_statistic() -> None:
+    pool = _dbz_pool()
+    shifted = pool.assign(mean=pool["mean"] + 32.0)
+    with_offset = ImportanceSelector(offset=-32.0, scale=5.0).select(pool, np.random.default_rng(3))
+    pre_shifted = ImportanceSelector(scale=5.0).select(shifted, np.random.default_rng(3))
+    np.testing.assert_array_equal(with_offset, pre_shifted)
+
+
+def test_importance_offset_must_be_finite() -> None:
+    with pytest.raises(ValueError, match="offset"):
+        ImportanceSelector(offset=float("nan"))
