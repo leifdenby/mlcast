@@ -1,12 +1,17 @@
 """Tests for the pure helpers in ``examples/scripts/val_diagnostics.py``."""
 
+import copy
 import importlib.util
 from pathlib import Path
 
+import fiddle as fdl
 import numpy as np
 import pandas as pd
 import pytest
+import pytorch_lightning as pl
 import torch
+
+from mlcast.data.source_data.sampling import StridedSelector
 
 _SCRIPT = Path(__file__).parents[1] / "examples" / "scripts" / "val_diagnostics.py"
 _spec = importlib.util.spec_from_file_location("val_diagnostics", _SCRIPT)
@@ -301,3 +306,51 @@ def test_build_config_applies_overrides():
     assert cfg.data.dataset_factory.forecast_steps == 12
     assert cfg.pl_module.ensemble_size == 10
     assert cfg.pl_module.loss_class == "afcrps"
+
+
+def test_build_config_restores_the_october_val_set() -> None:
+    """The DMI config's fixed val set is switched off: the checks draw their own subsets
+    from the whole (10%) val set, and `coverage`/`noise` describe the October behaviour."""
+    cfg = vd.build_config(vd.parse_args(["--check", "coverage"]))
+    assert cfg.data.val_selector is None
+    assert cfg.data.fixed_eval_windows is False
+    assert cfg.pl_module.val_seed is None
+
+
+def test_training_val_matches_check_checkpoints_all_column(tiny_cfg: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A training run's validation with the DMI config's settings (strided `val_selector`
+    over the eval selector, `fixed_eval_windows`, `val_seed`) scores the same windows, and
+    gets the same `val_loss`, as the `all` column of `--check checkpoints`."""
+    cfg, ckpt = tiny_cfg
+    n_windows, seed = 6, 0
+    monkeypatch.setattr(vd, "build_config", lambda args: cfg)
+    table = vd.check_checkpoints(
+        vd.parse_args(
+            ["--check", "checkpoints", "--checkpoint", ckpt, "--n-windows", str(n_windows), "--seed", str(seed)]
+            + ["--bins", "2", "--no-references"]
+        )
+    )
+
+    # what `--check checkpoints` scores as "all"
+    dm = fdl.build(cfg.data)
+    dm.setup("validate")
+    script_times = vd.window_start_times(dm.val_dataset)[vd.strided_positions(len(dm.val_dataset), n_windows)]
+
+    # the DMI config's validation, as a training run does it
+    train_cfg = copy.deepcopy(cfg)
+    train_cfg.data.val_selector = fdl.Config(
+        StridedSelector, n_windows=n_windows, base=copy.deepcopy(train_cfg.data.eval_selector)
+    )
+    train_cfg.data.fixed_eval_windows = True
+    train_cfg.pl_module.val_seed = seed
+    train_dm = fdl.build(train_cfg.data)
+    train_dm.setup("validate")
+    assert train_dm.val_dataset.random_time_offset is False
+    assert list(vd.window_start_times(train_dm.val_dataset)) == list(script_times)
+
+    module = fdl.build(train_cfg.pl_module)
+    # same device as `vd.score` ("auto"): CPU and GPU give slightly different losses
+    trainer = pl.Trainer(accelerator="auto", devices=1, logger=False, enable_checkpointing=False)
+    torch.manual_seed(123)  # whatever state training left the generators in
+    (metrics,) = trainer.validate(module, datamodule=train_dm, ckpt_path=ckpt, verbose=False)
+    assert float(metrics["val_loss"]) == pytest.approx(table["all"].iloc[0], rel=1e-6)

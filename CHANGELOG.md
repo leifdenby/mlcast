@@ -99,6 +99,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- DMI config (`dmi_500m_10min_convgru_experiment`): the logged `val_loss` scored only the first
+  `limit_val_batches` batches of the time-sorted val set (1.5–2.5 h of 1 January 2024) with random window offsets
+  and ensemble noise, so it couldn't compare runs or checkpoints. It now validates on 2000 windows strided across
+  2024 (`VAL_N_WINDOWS`), at fixed window starts and with seeded noise (`VAL_SEED`): the same windows and seed as
+  `val_diagnostics.py --check checkpoints`, whose `all` column it reproduces. Don't pass `limit_val_batches`.
+  `trainer.test()` is limited to 100 batches (it ran 15 h on the whole 2025 split), and the `train_loss_epoch`
+  checkpoint saves at epoch end (`save_on_train_epoch_end=True`), so mid-epoch validation (`val_check_interval`)
+  no longer crashes the run at its first validation. `val_diagnostics.py` switches the new val settings off so
+  its checks are unchanged.
 - Checkpoint upload to MLflow could crash training: mlflow.dmidev.org cuts the connection on ~770 MB uploads,
   and Lightning's `MLFlowLogger` lets the error stop the run (a continuation died at its first validation). Upload
   is now opt-in (`use_mlflow_logger(upload_checkpoints=True)`, default off), and the new `ResilientMLFlowLogger`

@@ -1,10 +1,18 @@
 """Diagnose whether the validation loss can tell checkpoints and runs apart.
 
-The DMI training runs validate on ``limit_val_batches`` batches of a val
-loader that is not shuffled and whose candidates are sorted by time, with a
-window start offset drawn at random on every pass and fresh ensemble noise.
-This script measures what that val subset covers and how noisy its loss is,
-and scores checkpoints on a fixed, time-spread val subset instead.
+The October 2026 DMI training runs validated on ``limit_val_batches``
+batches of a val loader that is not shuffled and whose candidates are sorted
+by time, with a window start offset drawn at random on every pass and fresh
+ensemble noise. This script measures what that val subset covers and how noisy
+its loss is, and scores checkpoints on a fixed, time-spread val subset instead.
+
+The DMI config now validates on that fixed subset itself (``val_selector``,
+``fixed_eval_windows`` and ``val_seed`` in ``mlcast.config.dmi``), so a run's
+logged ``val_loss`` equals the ``all`` column of ``--check checkpoints`` (with
+the default ``--n-windows`` and ``--seed``). ``build_config`` here switches
+those three back off, so ``coverage`` and ``noise`` still describe the
+October behaviour and ``checkpoints``/``bins`` draw their subsets from the
+whole val set, as before.
 
 Four checks, selected with ``--check``:
 
@@ -53,6 +61,8 @@ import pytorch_lightning as pl
 import torch
 from loguru import logger
 from torch.utils.data import DataLoader, Subset
+
+from mlcast.data.source_data.sampling.selection import strided_positions
 
 STAT_COLUMNS = ("mean", "frac_wet")
 
@@ -142,26 +152,6 @@ def describe_stats(groups: dict[str, pd.DataFrame], columns=STAT_COLUMNS) -> pd.
     return pd.DataFrame(rows).set_index(["group", "column"])
 
 
-def strided_positions(n_total: int, n_windows: int) -> np.ndarray:
-    """Return ``n_windows`` positions spread evenly over ``range(n_total)``.
-
-    Parameters
-    ----------
-    n_total : int
-        Number of candidates to choose from (sorted by time, so evenly spaced
-        positions are spread across the whole period).
-    n_windows : int
-        Number of positions wanted; capped at ``n_total``.
-
-    Returns
-    -------
-    numpy.ndarray
-        Strictly increasing integer positions.
-    """
-    n = min(n_windows, n_total)
-    return np.unique(np.linspace(0, n_total - 1, n).round().astype(int))
-
-
 def quantile_bins(values: np.ndarray, n_bins: int) -> list[np.ndarray]:
     """Split positions into ``n_bins`` groups by quantile of ``values``.
 
@@ -193,6 +183,11 @@ def build_config(args: argparse.Namespace) -> fdl.Config:
     cfg.pl_module.loss_class = args.loss_class
     if args.num_workers is not None:
         cfg.data.num_workers = args.num_workers
+    # Back to the October val set (the eval selector's 10%, random window offsets and
+    # noise): the checks below select, fix and seed their own subsets from it.
+    cfg.data.val_selector = None
+    cfg.data.fixed_eval_windows = False
+    cfg.pl_module.val_seed = None
     return cfg
 
 
@@ -293,8 +288,10 @@ def score(
         Lightning checkpoint to score, or ``None`` to score ``module`` as it is
         (for the reference forecasts).
     seed : int or None
-        If given, ``pl.seed_everything(seed)`` before scoring, which fixes the
-        ensemble noise. ``None`` leaves it random, as in training.
+        If given, ``pl.seed_everything(seed)`` before scoring and the module's
+        ``val_seed``, which fix the ensemble noise exactly as a training run's
+        validation with that ``val_seed`` does. ``None`` leaves it random, as in
+        the October runs.
     limit_batches : int or float
         Passed to the trainer as ``limit_val_batches``.
 
@@ -305,6 +302,7 @@ def score(
     """
     if seed is not None:
         pl.seed_everything(seed, workers=True, verbose=False)
+    module.val_seed = seed
     trainer = pl.Trainer(
         accelerator="auto",
         devices=1,

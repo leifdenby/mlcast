@@ -6,11 +6,13 @@ forecast horizon, and fixed calendar-year splits instead of the default
 ratio split.
 """
 
+import copy
 import datetime
 
 import fiddle as fdl
 from pytorch_lightning.callbacks import ModelCheckpoint
 
+from ..data.source_data.sampling import StridedSelector
 from .base import Experiment, training_experiment
 from .fiddlers import set_variables, use_mlflow_logger
 
@@ -20,6 +22,14 @@ INDEX_PATH = (
 )
 MLFLOW_TRACKING_URI = "https://mlflow.dmidev.org/"
 CHECKPOINT_EVERY_HOURS = 3
+# Fixed val set: this many windows strided across the val year, and the seed for the
+# ensemble noise. The same windows and seed as `examples/scripts/val_diagnostics.py
+# --check checkpoints` (defaults `--n-windows 2000`, `--seed 0`), so a run's logged
+# `val_loss` is that script's "all" column.
+VAL_N_WINDOWS = 2000
+VAL_SEED = 0
+# `trainer.test()` over the whole 2025 test split took 15 h on the H100.
+LIMIT_TEST_BATCHES = 100
 
 
 def dmi_500m_10min_convgru_experiment() -> fdl.Config[Experiment]:
@@ -43,6 +53,19 @@ def dmi_500m_10min_convgru_experiment() -> fdl.Config[Experiment]:
       default ratio split, so the 2025
       test season can never be contaminated by a ratio boundary landing
       mid-year;
+    - a fixed, time-spread val set: `VAL_N_WINDOWS` windows strided across
+      the val year (after the default uniform 10% eval selection), each
+      starting at its indexed window's first step, with the ensemble noise
+      seeded by `VAL_SEED` -- so the logged `val_loss` is the same on every
+      pass and comparable between runs and checkpoints (the default scores
+      the first `limit_val_batches` batches of the time-sorted val set, i.e.
+      the first hours of 1 January, with random window offsets and noise);
+    - `limit_test_batches` to `LIMIT_TEST_BATCHES`, since `trainer.test()`
+      over the whole test split took 15 h;
+    - `save_on_train_epoch_end=True` on the `train_loss_epoch` checkpoint,
+      which otherwise runs after every validation and, with mid-epoch
+      validation (`val_check_interval`), fails because `train_loss_epoch`
+      isn't logged until the epoch ends;
     - an extra checkpoint callback saving a checkpoint every
       `CHECKPOINT_EVERY_HOURS` hours of training, kept alongside the
       best-loss checkpoints;
@@ -94,6 +117,23 @@ def dmi_500m_10min_convgru_experiment() -> fdl.Config[Experiment]:
             "test": ("2025-01-01", "2025-12-31"),
         }
     }
+
+    # Fixed val set (see VAL_N_WINDOWS): the eval selector's uniform 10%, then strided over
+    # the year; test keeps the plain eval selector. Pass the full val set each time: don't
+    # set `limit_val_batches`, or only the first part of the year is scored.
+    # A copy, not the shared node, so the YAML config saved with each run stays a plain tree.
+    cfg.data.val_selector = fdl.Config(
+        StridedSelector, n_windows=VAL_N_WINDOWS, base=copy.deepcopy(cfg.data.eval_selector)
+    )
+    cfg.data.fixed_eval_windows = True
+    cfg.pl_module.val_seed = VAL_SEED
+
+    cfg.trainer.limit_test_batches = LIMIT_TEST_BATCHES
+
+    # callbacks[1] is the base config's ModelCheckpoint(monitor="train_loss_epoch"). Unset,
+    # Lightning saves it after every validation when validation runs mid-epoch, before
+    # `train_loss_epoch` exists, and the run crashes at its first validation.
+    cfg.trainer.callbacks[1].save_on_train_epoch_end = True
 
     # Time-based checkpoints (Lightning's ModelCheckpoint `train_time_interval`,
     # checked at the end of each training batch), kept alongside the
