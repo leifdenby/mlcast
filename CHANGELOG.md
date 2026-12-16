@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - (pending upstream) `StridedSelector` (registered as `"strided"`): keeps `n_windows` candidates evenly spaced
   through the (time-sorted) pool, after an optional `base` selector, so an evaluation subset is fixed and spread
   across the whole split. As `eval_selector` it gives val and test each such a subset.
+- (pending upstream) `NowcastLightningModule(val_seed=...)` seeds torch's generators at the start of every
+  validation pass (and restores them after), so the ensemble noise, and with a fixed val set the `val_loss`, is
+  the same on every pass. Default `None`: unseeded, as before.
 - (pending upstream) With `fiddler:use_mlflow_logger`, the training process's console output (logging, `print`s, warnings and the
   traceback of a crash) is uploaded to the MLflow run as `logs/console.log`, refreshed every 60 s while training
   runs (`console_upload_interval_seconds` to change it), so the log can be followed in the MLflow UI.
