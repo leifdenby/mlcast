@@ -27,11 +27,14 @@ from pydantic import (
     ConfigDict,
     NonNegativeFloat,
     NonNegativeInt,
+    PositiveFloat,
     PositiveInt,
     model_validator,
 )
 
-SCHEMA_VERSION = 1
+# v2 added `stat_units` and the Z-R constants (`zr_a`, `zr_b`, `zr_dbz_floor`);
+# a v1 index has none of them and its statistics are in the data's native units.
+SCHEMA_VERSION = 2
 # On-disk key of the sampling parameters in the parquet schema metadata. The
 # value predates the "sampling index" naming and is kept so that indexes built
 # before the rename stay readable.
@@ -81,6 +84,15 @@ class SamplingParameters(BaseModel):
     wet_threshold: NonNegativeFloat
     data_kind: Literal["rainrate", "reflectivity"]  # mirrors units.DEFAULT_WET_THRESHOLD
     units: str | None = None
+    # Units of the `sum`, `mean` and `frac_wet` statistics (and so of
+    # `wet_threshold`): "native" = the data variable's own units (dBZ for
+    # reflectivity), "mm/h" = reflectivity converted to rain rate with the
+    # Marshall-Palmer constants below before the statistics were taken. An index
+    # written before schema v2 carries no such key and counts as "native".
+    stat_units: Literal["native", "mm/h"] = "native"
+    zr_a: PositiveFloat | None = None
+    zr_b: PositiveFloat | None = None
+    zr_dbz_floor: float | None = None
     schema_version: int = SCHEMA_VERSION
 
     @property
@@ -88,12 +100,29 @@ class SamplingParameters(BaseModel):
         """Number of pixels in one datacube (time_depth * width * height)."""
         return self.time_depth * self.width * self.height
 
+    @property
+    def stat_units_label(self) -> str:
+        """Human-readable units of the statistics, e.g. ``"mm/h"`` or ``"dBZ"``."""
+        if self.stat_units == "mm/h":
+            return "mm/h"
+        return self.units or ("dBZ" if self.data_kind == "reflectivity" else "?")
+
+    @property
+    def has_reflectivity_stats(self) -> bool:
+        """True if ``sum``/``mean`` average reflectivity (dBZ), where no rain is not 0."""
+        return self.data_kind == "reflectivity" and self.stat_units == "native"
+
     @model_validator(mode="after")
     def _check_cross_field(self) -> SamplingParameters:
         if self.max_nan > self.total_px:
             raise ValueError(f"max_nan ({self.max_nan}) exceeds datacube size ({self.total_px})")
         if self.start_date > self.end_date:
             raise ValueError(f"start_date ({self.start_date}) is after end_date ({self.end_date})")
+        zr = (self.zr_a, self.zr_b, self.zr_dbz_floor)
+        if self.stat_units == "mm/h" and self.data_kind == "reflectivity" and None in zr:
+            raise ValueError("stat_units 'mm/h' on reflectivity data needs the Z-R constants zr_a, zr_b, zr_dbz_floor")
+        if self.stat_units == "mm/h" and self.data_kind == "rainrate":
+            raise ValueError("stat_units 'mm/h' is only for reflectivity data; rain-rate data is already 'native'")
         return self
 
 
