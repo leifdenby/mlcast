@@ -1,12 +1,17 @@
 """Tests for the pure helpers in ``examples/scripts/val_diagnostics.py``."""
 
+import copy
 import importlib.util
 from pathlib import Path
 
+import fiddle as fdl
 import numpy as np
 import pandas as pd
 import pytest
+import pytorch_lightning as pl
 import torch
+
+from mlcast.data.source_data.sampling import StridedSelector, UniformSelector
 
 _SCRIPT = Path(__file__).parents[1] / "examples" / "scripts" / "val_diagnostics.py"
 _spec = importlib.util.spec_from_file_location("val_diagnostics", _SCRIPT)
@@ -69,16 +74,10 @@ def test_quantile_bins_with_ties_are_balanced():
     assert [len(b) for b in bins] == [5, 5]
 
 
-class _FakeDataset:
-    def __init__(self, steps, dt):
-        self.steps, self.dt = steps, dt
-
-
-def test_fix_windows_pins_window_start():
-    ds = _FakeDataset(steps=18, dt=24)
-    vd.fix_windows(ds)
-    # `__getitem__` draws a random start only when steps < dt
-    assert not ds.steps < ds.dt
+def test_with_val_window_start_changes_val_only() -> None:
+    cfg = vd.build_config(vd.parse_args(["--check", "coverage"]))
+    vd.with_val_window_start(cfg, "first")
+    assert cfg.data.window_start == {"train": "random", "val": "first", "test": "first"}
 
 
 def test_persistence_repeats_last_frame_for_every_lead_and_member():
@@ -221,7 +220,7 @@ def tiny_cfg(fp_test_dataset: Path, tmp_path: Path):
     f.zarr_path = str(fp_test_dataset.absolute())
     f.index_path = str(index_path)
     f.standard_names = ["rainfall_flux"]
-    f.input_steps, f.forecast_steps, f.time_depth = 2, 2, 4
+    f.input_steps, f.forecast_steps, f.time_depth = 2, 2, 6
     f.width = f.height = 32
     cfg.data.splits = {
         "time": {
@@ -301,3 +300,51 @@ def test_build_config_applies_overrides():
     assert cfg.data.dataset_factory.forecast_steps == 12
     assert cfg.pl_module.ensemble_size == 10
     assert cfg.pl_module.loss_class == "afcrps"
+
+
+def test_build_config_restores_the_october_val_set() -> None:
+    """The DMI config's fixed val set is switched off: the checks draw their own subsets
+    from the whole (10%) val set, and `coverage`/`noise` describe the October behaviour."""
+    cfg = vd.build_config(vd.parse_args(["--check", "coverage"]))
+    assert cfg.data.eval_selector.__fn_or_cls__ is UniformSelector
+    assert cfg.data.eval_selector.keep_fraction == 0.1
+    assert cfg.data.window_start["val"] == "random"
+    assert cfg.pl_module.val_seed is None
+
+
+def test_training_val_matches_check_checkpoints_all_column(tiny_cfg: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A training run's validation with the DMI config's settings (a strided eval selector
+    over the uniform one, `window_start` "first" for val, `val_seed`) scores the same windows,
+    and gets the same `val_loss`, as the `all` column of `--check checkpoints`."""
+    cfg, ckpt = tiny_cfg
+    n_windows, seed = 6, 0
+    monkeypatch.setattr(vd, "build_config", lambda args: cfg)
+    table = vd.check_checkpoints(
+        vd.parse_args(
+            ["--check", "checkpoints", "--checkpoint", ckpt, "--n-windows", str(n_windows), "--seed", str(seed)]
+            + ["--bins", "2", "--no-references"]
+        )
+    )
+
+    # what `--check checkpoints` scores as "all"
+    dm = fdl.build(vd.with_val_window_start(copy.deepcopy(cfg), "first").data)
+    dm.setup("validate")
+    script_times = vd.window_start_times(dm.val_dataset)[vd.strided_positions(len(dm.val_dataset), n_windows)]
+
+    # the DMI config's validation, as a training run does it
+    train_cfg = copy.deepcopy(cfg)
+    train_cfg.data.eval_selector = fdl.Config(StridedSelector, n_windows=n_windows, base=train_cfg.data.eval_selector)
+    train_cfg.data.window_start = {"train": "random", "val": "first", "test": "first"}
+    train_cfg.pl_module.val_seed = seed
+    train_dm = fdl.build(train_cfg.data)
+    train_dm.setup("validate")
+    assert train_dm.val_dataset.window_start == "first"
+    assert train_dm.val_dataset.steps < train_dm.val_dataset.dt  # so the window start matters
+    assert list(vd.window_start_times(train_dm.val_dataset)) == list(script_times)
+
+    module = fdl.build(train_cfg.pl_module)
+    # same device as `vd.score` ("auto"): CPU and GPU give slightly different losses
+    trainer = pl.Trainer(accelerator="auto", devices=1, logger=False, enable_checkpointing=False)
+    torch.manual_seed(123)  # whatever state training left the generators in
+    (metrics,) = trainer.validate(module, datamodule=train_dm, ckpt_path=ckpt, verbose=False)
+    assert float(metrics["val_loss"]) == pytest.approx(table["all"].iloc[0], rel=1e-6)
