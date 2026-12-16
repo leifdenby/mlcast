@@ -6,11 +6,12 @@ by time, with a window start offset drawn at random on every pass and fresh
 ensemble noise. This script measures what that val subset covers and how noisy
 its loss is, and scores checkpoints on a fixed, time-spread val subset instead.
 
-The DMI config now validates on that fixed subset itself (``val_selector``,
-``fixed_eval_windows`` and ``val_seed`` in ``mlcast.config.dmi``), so a run's
-logged ``val_loss`` equals the ``all`` column of ``--check checkpoints`` (with
-the default ``--n-windows`` and ``--seed``). ``build_config`` here switches
-those three back off, so ``coverage`` and ``noise`` still describe the
+The DMI config now validates on that fixed subset itself (a strided
+``eval_selector``, ``fixed_eval_windows`` and ``val_seed`` in
+``mlcast.config.dmi``), so a run's logged ``val_loss`` equals the ``all``
+column of ``--check checkpoints`` (with the default ``--n-windows`` and
+``--seed``). ``build_config`` here switches those three back off (the
+uniform 10% under the strided selector), so ``coverage`` and ``noise`` still describe the
 October behaviour and ``checkpoints``/``bins`` draw their subsets from the
 whole val set, as before.
 
@@ -183,9 +184,10 @@ def build_config(args: argparse.Namespace) -> fdl.Config:
     cfg.pl_module.loss_class = args.loss_class
     if args.num_workers is not None:
         cfg.data.num_workers = args.num_workers
-    # Back to the October val set (the eval selector's 10%, random window offsets and
-    # noise): the checks below select, fix and seed their own subsets from it.
-    cfg.data.val_selector = None
+    # Back to the October val set (the eval selector's uniform 10% under the strided
+    # selector, random window offsets and noise): the checks below select, fix and seed
+    # their own subsets from it.
+    cfg.data.eval_selector = cfg.data.eval_selector.base
     cfg.data.fixed_eval_windows = False
     cfg.pl_module.val_seed = None
     return cfg

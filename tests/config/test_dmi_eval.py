@@ -1,8 +1,9 @@
-"""Tests for the DMI config's evaluation settings: fixed val set, limited test, checkpointing."""
+"""Tests for the DMI config's evaluation settings: fixed val and test sets, checkpointing."""
 
 from pathlib import Path
 
 import fiddle as fdl
+import pytest
 import pytorch_lightning as pl
 import torch
 from fiddle.experimental.yaml_serialization import dump_yaml
@@ -10,33 +11,40 @@ from pytorch_lightning.callbacks import ModelCheckpoint
 from torch.utils.data import DataLoader, Dataset
 
 from mlcast.config import dmi_500m_10min_convgru_experiment, load_yaml_config
-from mlcast.config.dmi import VAL_N_WINDOWS, VAL_SEED
+from mlcast.config.consistency_checks import validate_config
+from mlcast.config.dmi import EVAL_N_WINDOWS, VAL_SEED
 from mlcast.data.source_data.sampling import StridedSelector, UniformSelector
 from mlcast.models.convgru import ConvGruModel
 from mlcast.nowcasting_module import NowcastLightningModule
 
 
-def test_dmi_config_validates_on_a_fixed_time_spread_val_set() -> None:
-    """The val set is `VAL_N_WINDOWS` windows strided over the val year after the eval
-    selector's uniform 10%, at fixed window starts and with seeded ensemble noise, the same
-    as `val_diagnostics.py --check checkpoints` (2000 windows, seed 0)."""
+def test_dmi_config_evaluates_on_fixed_time_spread_val_and_test_sets() -> None:
+    """Val and test are each `EVAL_N_WINDOWS` windows strided over their year after the
+    uniform 10% eval selection, at fixed window starts, with seeded val ensemble noise: the
+    same as `val_diagnostics.py --check checkpoints` (2000 windows, seed 0)."""
     experiment = fdl.build(dmi_500m_10min_convgru_experiment())
 
-    val_selector = experiment.data.val_selector
-    assert isinstance(val_selector, StridedSelector)
-    assert val_selector.n_windows == VAL_N_WINDOWS == 2000
-    assert isinstance(val_selector.base, UniformSelector)
-    assert val_selector.base.keep_fraction == experiment.data.eval_selector.keep_fraction == 0.1
-    assert val_selector.base is not experiment.data.eval_selector  # a copy, not a shared node
+    eval_selector = experiment.data.eval_selector
+    assert isinstance(eval_selector, StridedSelector)
+    assert eval_selector.n_windows == EVAL_N_WINDOWS == 2000
+    assert isinstance(eval_selector.base, UniformSelector)
+    assert eval_selector.base.keep_fraction == 0.1
     assert experiment.data.fixed_eval_windows is True
     assert experiment.pl_module.val_seed == VAL_SEED == 0
-    # the whole fixed val set is scored on every pass
+    # the whole fixed val and test sets are scored
     assert experiment.trainer.limit_val_batches == 1.0
+    assert experiment.trainer.limit_test_batches == 1.0
 
 
-def test_dmi_config_limits_the_test_phase() -> None:
-    experiment = fdl.build(dmi_500m_10min_convgru_experiment())
-    assert experiment.trainer.limit_test_batches == 100
+def test_dmi_config_rejects_limits_that_truncate_the_eval_sets() -> None:
+    """B0's old `limit_val_batches=100`/`limit_test_batches=100` at batch 16 would score
+    only the first 1600 of the 2000 windows (January to October)."""
+    for name in ("limit_val_batches", "limit_test_batches"):
+        cfg = dmi_500m_10min_convgru_experiment()
+        cfg.data.batch_size = 16
+        setattr(cfg.trainer, name, 100)
+        with pytest.raises(ValueError, match=f"Contract 5 violated: trainer.{name}"):
+            validate_config(cfg)
 
 
 def test_dmi_config_train_loss_checkpoint_saves_at_epoch_end() -> None:
@@ -84,13 +92,13 @@ class _TinyWindows(Dataset):
         return {"input": self.data[idx, :2], "target": self.data[idx, 2:]}
 
 
-def test_dmi_config_val_selector_survives_yaml_round_trip(tmp_path: Path) -> None:
+def test_dmi_config_eval_settings_survive_yaml_round_trip(tmp_path: Path) -> None:
     yaml_path = tmp_path / "config.yaml"
     yaml_path.write_text(dump_yaml(dmi_500m_10min_convgru_experiment()))
     experiment = fdl.build(load_yaml_config(str(yaml_path)))
 
-    assert isinstance(experiment.data.val_selector, StridedSelector)
-    assert experiment.data.val_selector.n_windows == 2000
-    assert experiment.data.val_selector.base.keep_fraction == 0.1
+    assert isinstance(experiment.data.eval_selector, StridedSelector)
+    assert experiment.data.eval_selector.n_windows == 2000
+    assert experiment.data.eval_selector.base.keep_fraction == 0.1
     assert experiment.data.fixed_eval_windows is True
     assert experiment.pl_module.val_seed == 0

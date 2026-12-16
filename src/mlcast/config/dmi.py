@@ -6,7 +6,6 @@ forecast horizon, and fixed calendar-year splits instead of the default
 ratio split.
 """
 
-import copy
 import datetime
 
 import fiddle as fdl
@@ -22,14 +21,13 @@ INDEX_PATH = (
 )
 MLFLOW_TRACKING_URI = "https://mlflow.dmidev.org/"
 CHECKPOINT_EVERY_HOURS = 3
-# Fixed val set: this many windows strided across the val year, and the seed for the
-# ensemble noise. The same windows and seed as `examples/scripts/val_diagnostics.py
-# --check checkpoints` (defaults `--n-windows 2000`, `--seed 0`), so a run's logged
-# `val_loss` is that script's "all" column.
-VAL_N_WINDOWS = 2000
+# Fixed evaluation sets: this many windows strided across each of the val and test
+# years, and the seed for the val ensemble noise. For val, the same windows and seed as
+# `examples/scripts/val_diagnostics.py --check checkpoints` (defaults `--n-windows 2000`,
+# `--seed 0`), so a run's logged `val_loss` is that script's "all" column. The strided
+# set also bounds `trainer.test()`, which took 15 h on the whole 2025 split.
+EVAL_N_WINDOWS = 2000
 VAL_SEED = 0
-# `trainer.test()` over the whole 2025 test split took 15 h on the H100.
-LIMIT_TEST_BATCHES = 100
 
 
 def dmi_500m_10min_convgru_experiment() -> fdl.Config[Experiment]:
@@ -53,15 +51,18 @@ def dmi_500m_10min_convgru_experiment() -> fdl.Config[Experiment]:
       default ratio split, so the 2025
       test season can never be contaminated by a ratio boundary landing
       mid-year;
-    - a fixed, time-spread val set: `VAL_N_WINDOWS` windows strided across
-      the val year (after the default uniform 10% eval selection), each
-      starting at its indexed window's first step, with the ensemble noise
-      seeded by `VAL_SEED` -- so the logged `val_loss` is the same on every
-      pass and comparable between runs and checkpoints (the default scores
-      the first `limit_val_batches` batches of the time-sorted val set, i.e.
-      the first hours of 1 January, with random window offsets and noise);
-    - `limit_test_batches` to `LIMIT_TEST_BATCHES`, since `trainer.test()`
-      over the whole test split took 15 h;
+    - fixed, time-spread val and test sets: the eval selector keeps
+      `EVAL_N_WINDOWS` windows strided across each split's year (after the
+      default uniform 10% eval selection), each sample starting at its
+      indexed window's first step, with the val ensemble noise seeded by
+      `VAL_SEED` -- so the logged `val_loss` is the same on every pass and
+      comparable between runs and checkpoints (the default scores the first
+      `limit_val_batches` batches of the time-sorted val set, i.e. the first
+      hours of 1 January, with random window offsets and noise), and
+      `trainer.test()` scores 2000 windows over 2025 instead of the whole
+      split (15 h). Don't set `limit_val_batches` or `limit_test_batches`:
+      they would score only the start of the year (`validate_config`
+      contract 5 refuses it);
     - `save_on_train_epoch_end=True` on the `train_loss_epoch` checkpoint,
       which otherwise runs after every validation and, with mid-epoch
       validation (`val_check_interval`), fails because `train_loss_epoch`
@@ -118,17 +119,12 @@ def dmi_500m_10min_convgru_experiment() -> fdl.Config[Experiment]:
         }
     }
 
-    # Fixed val set (see VAL_N_WINDOWS): the eval selector's uniform 10%, then strided over
-    # the year; test keeps the plain eval selector. Pass the full val set each time: don't
-    # set `limit_val_batches`, or only the first part of the year is scored.
-    # A copy, not the shared node, so the YAML config saved with each run stays a plain tree.
-    cfg.data.val_selector = fdl.Config(
-        StridedSelector, n_windows=VAL_N_WINDOWS, base=copy.deepcopy(cfg.data.eval_selector)
-    )
+    # Fixed val and test sets (see EVAL_N_WINDOWS): the base eval selector's uniform 10%,
+    # then strided over each split's year. Score the whole set each time: don't set
+    # `limit_val_batches`/`limit_test_batches`, or only the start of the year is scored.
+    cfg.data.eval_selector = fdl.Config(StridedSelector, n_windows=EVAL_N_WINDOWS, base=cfg.data.eval_selector)
     cfg.data.fixed_eval_windows = True
     cfg.pl_module.val_seed = VAL_SEED
-
-    cfg.trainer.limit_test_batches = LIMIT_TEST_BATCHES
 
     # callbacks[1] is the base config's ModelCheckpoint(monitor="train_loss_epoch"). Unset,
     # Lightning saves it after every validation when validation runs mid-epoch, before

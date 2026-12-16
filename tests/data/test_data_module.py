@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 from torch.utils.data import DataLoader, Dataset
 
-from mlcast.data.source_data.sampling import StridedSelector, UniformSelector
+from mlcast.data.source_data.sampling import UniformSelector
 from mlcast.data.source_data_datamodule import SourceDataDataModule
 from mlcast.data.splits import (
     normalize_splits,
@@ -373,31 +373,6 @@ def test_data_module_injects_train_selector_only_on_train() -> None:
     assert dm.train_dataset.kwargs["selector"] is train_s
     assert dm.val_dataset.kwargs["selector"] is eval_s
     assert dm.test_dataset.kwargs["selector"] is eval_s
-
-
-def test_data_module_val_selector_overrides_eval_selector_for_val_only() -> None:
-    dataset_factory = functools.partial(MockDataset, zarr_path="mock.zarr")
-    eval_selector = UniformSelector(keep_fraction=0.1)
-    val_selector = StridedSelector(n_windows=10)
-    splits = {
-        "time": {
-            "train": ("2016-01-01", "2021-12-31"),
-            "val": ("2022-01-01", "2022-12-31"),
-            "test": ("2023-01-01", "2023-12-31"),
-        }
-    }
-
-    dm = SourceDataDataModule(
-        dataset_factory=dataset_factory, splits=splits, eval_selector=eval_selector, val_selector=val_selector
-    )
-    dm.setup()
-    assert dm.val_dataset.kwargs["selector"] is val_selector
-    assert dm.test_dataset.kwargs["selector"] is eval_selector
-
-    # without a val_selector, val falls back to eval_selector
-    dm = SourceDataDataModule(dataset_factory=dataset_factory, splits=splits, eval_selector=eval_selector)
-    dm.setup()
-    assert dm.val_dataset.kwargs["selector"] is eval_selector
 
 
 def test_data_module_fixed_eval_windows_only_on_val_and_test() -> None:

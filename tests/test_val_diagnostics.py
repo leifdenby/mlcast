@@ -11,7 +11,7 @@ import pytest
 import pytorch_lightning as pl
 import torch
 
-from mlcast.data.source_data.sampling import StridedSelector
+from mlcast.data.source_data.sampling import StridedSelector, UniformSelector
 
 _SCRIPT = Path(__file__).parents[1] / "examples" / "scripts" / "val_diagnostics.py"
 _spec = importlib.util.spec_from_file_location("val_diagnostics", _SCRIPT)
@@ -312,14 +312,15 @@ def test_build_config_restores_the_october_val_set() -> None:
     """The DMI config's fixed val set is switched off: the checks draw their own subsets
     from the whole (10%) val set, and `coverage`/`noise` describe the October behaviour."""
     cfg = vd.build_config(vd.parse_args(["--check", "coverage"]))
-    assert cfg.data.val_selector is None
+    assert cfg.data.eval_selector.__fn_or_cls__ is UniformSelector
+    assert cfg.data.eval_selector.keep_fraction == 0.1
     assert cfg.data.fixed_eval_windows is False
     assert cfg.pl_module.val_seed is None
 
 
 def test_training_val_matches_check_checkpoints_all_column(tiny_cfg: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A training run's validation with the DMI config's settings (strided `val_selector`
-    over the eval selector, `fixed_eval_windows`, `val_seed`) scores the same windows, and
+    """A training run's validation with the DMI config's settings (a strided eval selector
+    over the uniform one, `fixed_eval_windows`, `val_seed`) scores the same windows, and
     gets the same `val_loss`, as the `all` column of `--check checkpoints`."""
     cfg, ckpt = tiny_cfg
     n_windows, seed = 6, 0
@@ -338,9 +339,7 @@ def test_training_val_matches_check_checkpoints_all_column(tiny_cfg: tuple, monk
 
     # the DMI config's validation, as a training run does it
     train_cfg = copy.deepcopy(cfg)
-    train_cfg.data.val_selector = fdl.Config(
-        StridedSelector, n_windows=n_windows, base=copy.deepcopy(train_cfg.data.eval_selector)
-    )
+    train_cfg.data.eval_selector = fdl.Config(StridedSelector, n_windows=n_windows, base=train_cfg.data.eval_selector)
     train_cfg.data.fixed_eval_windows = True
     train_cfg.pl_module.val_seed = seed
     train_dm = fdl.build(train_cfg.data)
