@@ -86,3 +86,26 @@ def validate_config(cfg: fdl.Config) -> None:
             f"Contract 4 violated: dataset_factory.return_mask ({dataset_factory.return_mask}) "
             f"must match pl_module.masked_loss ({pl_module.masked_loss})."
         )
+
+    # Contract 5: a strided val set (StridedSelector) must be scored whole. The windows are
+    # sorted by time, so `limit_val_batches` cutting it short scores only the start of the
+    # val period, which is what the strided set is there to avoid.
+    _check_strided_val_is_not_truncated(cfg)
+
+
+def _check_strided_val_is_not_truncated(cfg: fdl.Config) -> None:
+    """Raise if ``limit_val_batches`` would score only part of a ``StridedSelector`` val set."""
+    val_selector = getattr(cfg.data, "val_selector", None)
+    n_windows = getattr(val_selector, "n_windows", None)
+    if n_windows is None:
+        return
+    limit = getattr(cfg.trainer, "limit_val_batches", None)
+    if limit is None or (isinstance(limit, float) and limit >= 1.0):
+        return
+    batch_size = getattr(cfg.data, "batch_size", 1)
+    if isinstance(limit, float) or limit * batch_size < n_windows:
+        raise ValueError(
+            f"Contract 5 violated: trainer.limit_val_batches={limit} (batch size {batch_size}) scores only part "
+            f"of the {n_windows}-window strided val set (data.val_selector), i.e. only the start of the val "
+            "period. Leave limit_val_batches unset to score all of it."
+        )

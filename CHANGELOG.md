@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - (pending upstream) `NowcastLightningModule(val_seed=...)` seeds torch's generators at the start of every
   validation pass (and restores them after), so the ensemble noise, and with a fixed val set the `val_loss`, is
   the same on every pass.
+- `validate_config` contract 5: raises if `trainer.limit_val_batches` would score only part of a `StridedSelector`
+  val set (its first windows in time).
 - (pending upstream) With `fiddler:use_mlflow_logger`, the training process's console output (logging, `print`s, warnings and the
   traceback of a crash) is uploaded to the MLflow run as `logs/console.log`, refreshed every 60 s while training
   runs (`console_upload_interval_seconds` to change it), so the log can be followed in the MLflow UI.
