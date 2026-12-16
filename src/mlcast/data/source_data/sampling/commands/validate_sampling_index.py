@@ -42,7 +42,13 @@ def _summary_grid(path: str) -> Table:
     grid.add_row("Range", f"📅  {meta.start_date:%Y-%m-%d} → {meta.end_date:%Y-%m-%d}")
     grid.add_row("Time step", f"🕒  {meta.time_step_minutes} min")
     grid.add_row("Max NaN", f"🔍  {meta.max_nan:,} per datacube")
-    grid.add_row("Data kind", f"💧  {meta.data_kind}   (wet > {meta.wet_threshold:g} {meta.units or '?'})")
+    grid.add_row(
+        "Data kind",
+        f"💧  {meta.data_kind} ({meta.units or '?'})   statistics in {meta.stat_units_label}"
+        f"   (wet > {meta.wet_threshold:g} {meta.stat_units_label})",
+    )
+    if meta.stat_units == "mm/h":
+        grid.add_row("Z-R", f"📐  Z = {meta.zr_a:g} R^{meta.zr_b:g}, <= {meta.zr_dbz_floor:g} dBZ -> 0 mm/h")
     grid.add_row("Rows", f"🔢  {pq.read_metadata(path).num_rows:,}")
     grid.add_row("Schema", f"📐  v{meta.schema_version}")
     return grid
