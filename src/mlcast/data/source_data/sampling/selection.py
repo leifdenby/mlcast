@@ -66,10 +66,16 @@ class UniformSelector(CandidateSelector):
 @register_selector("importance")
 class ImportanceSelector(CandidateSelector):
     """Keep each candidate with probability ``w / w.max()``, where the weight
-    ``w = q_min + mean_weight * (1 - exp(-s / scale))`` rises with a per-row
-    statistic ``s`` (the ``column``). High-statistic datacubes are kept
+    ``w = q_min + mean_weight * (1 - exp(-(s - offset) / scale))`` rises with a
+    per-row statistic ``s`` (the ``column``). High-statistic datacubes are kept
     preferentially and common ones thinned out, without duplication. Needs the
     chosen ``column`` (a legacy CSV index has none).
+
+    The defaults (``offset=0``, ``scale=1``) suit a statistic that is zero for
+    no rain, such as a ``mean`` in mm/h. For reflectivity in dBZ, where no echo
+    is stored as a negative value (DMI: -32 dBZ), set ``offset`` to that
+    no-echo value and ``scale`` to a few dBZ: with ``offset=0`` every window
+    with ``s < 0`` gets a negative weight and is never kept.
 
     Parameters
     ----------
@@ -79,22 +85,56 @@ class ImportanceSelector(CandidateSelector):
     q_min : float
         Floor weight on every candidate, keeping some low-statistic windows.
     scale : float
-        Saturation scale of ``1 - exp(-s / scale)``; set it on the order of the
-        column's typical magnitude (``mean``/``frac_wet`` ~ O(1); ``sum`` large).
+        Saturation scale of ``1 - exp(-(s - offset) / scale)``; set it on the
+        order of the column's typical range above ``offset`` (``mean`` in mm/h
+        or ``frac_wet`` ~ O(1); ``sum`` large; ``mean`` in dBZ ~ 10).
     mean_weight : float
         Weight given to the statistic; relative to ``q_min`` it sets how hard
         low-statistic windows are thinned versus high ones.
+    offset : float
+        Value of the statistic that counts as "no signal": the response is
+        zero there, so such windows get weight ``q_min``. ``0`` (default) for
+        mm/h; the no-echo value (e.g. ``-32``) for dBZ. Rows with ``s <
+        offset`` get a weight below ``q_min`` (negative, so never kept, once
+        ``s - offset < -scale * log1p(q_min / mean_weight)``). A missing
+        (NaN) statistic is treated as ``s = offset``, i.e. weight ``q_min``.
     """
 
-    def __init__(self, column: str = "mean", q_min: float = 1e-4, scale: float = 1.0, mean_weight: float = 0.1) -> None:
+    def __init__(
+        self,
+        column: str = "mean",
+        q_min: float = 1e-4,
+        scale: float = 1.0,
+        mean_weight: float = 0.1,
+        offset: float = 0.0,
+    ) -> None:
         if scale <= 0:
             raise ValueError(f"scale must be positive, got {scale}")
         if q_min < 0 or mean_weight < 0:
             raise ValueError(f"q_min and mean_weight must be non-negative, got {q_min}, {mean_weight}")
+        if not np.isfinite(offset):
+            raise ValueError(f"offset must be finite, got {offset}")
         self.column = column
         self.q_min = q_min
         self.scale = scale
         self.mean_weight = mean_weight
+        self.offset = offset
+
+    def weights(self, stat: np.ndarray) -> np.ndarray:
+        """Return the unnormalised weight ``w`` of each value of the statistic.
+
+        Parameters
+        ----------
+        stat : numpy.ndarray
+            Values of the ``column`` statistic; NaN counts as ``offset``.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``q_min + mean_weight * (1 - exp(-(stat - offset) / scale))``.
+        """
+        shifted = np.nan_to_num(np.asarray(stat, dtype=float) - self.offset, nan=0.0)
+        return self.q_min + self.mean_weight * (1.0 - np.exp(-shifted / self.scale))
 
     def select(self, candidates: pd.DataFrame, rng: np.random.Generator) -> np.ndarray:
         if self.column not in candidates.columns:
@@ -104,8 +144,7 @@ class ImportanceSelector(CandidateSelector):
                 f"(t, x, y), so use it without a selector (selector=None)."
             )
         # floor weight + a saturating response to the statistic; NaNs floored to q_min
-        stat = np.nan_to_num(candidates[self.column].to_numpy(dtype=float), nan=0.0)
-        weights = self.q_min + self.mean_weight * (1.0 - np.exp(-stat / self.scale))
+        weights = self.weights(candidates[self.column].to_numpy(dtype=float))
         w_max = weights.max(initial=0.0)
         probs = weights / w_max if w_max > 0 else np.zeros_like(weights)
         return np.flatnonzero(rng.random(len(candidates)) < probs)

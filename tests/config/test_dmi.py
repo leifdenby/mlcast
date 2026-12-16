@@ -1,4 +1,7 @@
 import datetime
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import fiddle as fdl
@@ -7,6 +10,7 @@ from pytorch_lightning.callbacks import ModelCheckpoint
 from pytorch_lightning.loggers import MLFlowLogger
 
 from mlcast.config import dmi_500m_10min_convgru_experiment, load_yaml_config, validate_config
+from mlcast.data.source_data.sampling import ImportanceSelector
 
 
 def test_dmi_500m_10min_convgru_experiment_config():
@@ -76,3 +80,33 @@ def test_dmi_config_builds_after_yaml_round_trip(tmp_path: Path) -> None:
             "test": ("2025-01-01", "2025-12-31"),
         }
     }
+
+
+def test_dmi_config_train_selector_default_and_dbz_override() -> None:
+    """The DMI train selector keeps the mm/h default; offset, scale and q_min are settable via `set:`."""
+    selector = fdl.build(dmi_500m_10min_convgru_experiment().data.train_selector)
+    assert isinstance(selector, ImportanceSelector)
+    assert (selector.offset, selector.scale, selector.q_min, selector.mean_weight) == (0.0, 1.0, 1e-4, 0.1)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mlcast",
+            "train",
+            "--config",
+            "config:dmi_500m_10min_convgru_experiment",
+            "--config",
+            "set:data.train_selector.offset=-32.0",
+            "--config",
+            "set:data.train_selector.scale=10.0",
+            "--config",
+            "set:data.train_selector.q_min=0.01",
+            "--print_config_and_exit",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, "COLUMNS": "1000"},  # rich wraps the printed config at the terminal width
+    )
+    assert "ImportanceSelector(q_min=0.01, scale=10.0, offset=-32.0)" in result.stdout

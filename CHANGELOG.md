@@ -59,6 +59,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ("trainlike") subset, next to persistence and always-dry reference forecasts. `--check bins` scores
   checkpoints per rain-intensity bin of the index `mean` (equal windows per bin) and writes a CSV for
   loss-against-step curves per bin. @leifdenby
+- `ImportanceSelector` takes an `offset`: the value of the statistic that counts as no signal, so the weight is
+  `q_min + mean_weight * (1 - exp(-(s - offset) / scale))`. The default `offset=0` keeps the mm/h behaviour;
+  for a `mean` in dBZ set it to the no-echo value (DMI: `--config set:data.train_selector.offset=-32.0`, with
+  `scale` and `q_min`), since with `offset=0` every window with a mean below 0 dBZ is dropped. The DMI
+  config's default is unchanged. @leifdenby
 
 ### Changed
 
