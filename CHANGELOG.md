@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - (pending upstream) `SourceDataIndexedDataset(random_time_offset=False)` starts every sample at its indexed
   window's first step instead of a random offset drawn on every access; `SourceDataDataModule(fixed_eval_windows=True)`
   sets it for the val and test datasets, so their samples are the same on every pass.
+- (pending upstream) `NowcastLightningModule(val_seed=...)` seeds torch's generators at the start of every
+  validation pass (and restores them after), so the ensemble noise, and with a fixed val set the `val_loss`, is
+  the same on every pass.
 - (pending upstream) With `fiddler:use_mlflow_logger`, the training process's console output (logging, `print`s, warnings and the
   traceback of a crash) is uploaded to the MLflow run as `logs/console.log`, refreshed every 60 s while training
   runs (`console_upload_interval_seconds` to change it), so the log can be followed in the MLflow UI.
