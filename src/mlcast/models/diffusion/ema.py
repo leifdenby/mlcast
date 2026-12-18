@@ -1,5 +1,7 @@
 """Exponential moving average helpers for diffusion weights."""
 
+from typing import Any
+
 import torch
 import torch.nn as nn
 
@@ -59,3 +61,51 @@ class ExponentialMovingAverage:
                 backup_param = backup_param.to(parameter.device)
             parameter.data.copy_(backup_param.data)
         self.backup_params = None
+
+    def state_dict(self) -> dict[str, Any]:
+        """Return the EMA state to store in a checkpoint.
+
+        The shadow parameters are not part of the tracked module's own
+        ``state_dict``, so they have to be saved separately (see
+        ``LatentSpaceForecastingTaskModule.on_save_checkpoint``).
+
+        Returns
+        -------
+        dict of str to Any
+            ``decay`` and the ``shadow_params`` (moved to CPU), in the order of
+            the module's trainable parameters.
+        """
+        return {
+            "decay": self.decay,
+            "shadow_params": [shadow_param.detach().cpu() for shadow_param in self.shadow_params],
+        }
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Restore the EMA state from a checkpoint.
+
+        Parameters
+        ----------
+        state_dict : dict of str to Any
+            State as returned by :meth:`state_dict`.
+
+        Raises
+        ------
+        ValueError
+            If the stored shadow parameters do not match the shapes of the
+            module's trainable parameters.
+        """
+        trainable_params = [parameter for parameter in self.module.parameters() if parameter.requires_grad]
+        shadow_params = state_dict["shadow_params"]
+        stored_shapes = [tuple(shadow_param.shape) for shadow_param in shadow_params]
+        module_shapes = [tuple(parameter.shape) for parameter in trainable_params]
+        if stored_shapes != module_shapes:
+            raise ValueError(
+                "EMA state does not match the tracked module: the checkpoint has "
+                f"{len(stored_shapes)} shadow parameters, the module {len(module_shapes)} trainable parameters, "
+                "or their shapes differ."
+            )
+        self.decay = state_dict["decay"]
+        self.shadow_params = [
+            shadow_param.detach().clone().to(device=parameter.device, dtype=parameter.dtype)
+            for shadow_param, parameter in zip(shadow_params, trainable_params, strict=True)
+        ]
