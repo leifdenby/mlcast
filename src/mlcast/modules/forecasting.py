@@ -10,6 +10,7 @@ import torch
 from beartype import beartype
 from einops import rearrange
 from jaxtyping import Float, jaxtyped
+from loguru import logger
 
 from mlcast.data.normalization import DENORMALIZATION_REGISTRY, NORMALIZATION_REGISTRY
 from mlcast.losses import build_loss
@@ -631,15 +632,60 @@ class LatentSpaceForecastingTaskModule(BaseForecastingTaskModule):
         self._freeze_autoencoder()
 
     def on_validation_start(self) -> None:
-        """Swap EMA weights in before validation when enabled."""
+        """Freeze the reused autoencoder before validation."""
         self._freeze_autoencoder()
+
+    # The EMA swap for validation uses the epoch-level hooks rather than
+    # ``on_validation_start``/``on_validation_end``. ``ModelCheckpoint`` saves
+    # in its ``on_validation_end`` when validation does not run exactly once
+    # per training epoch (e.g. ``val_check_interval < 1.0``), and Lightning
+    # calls the callbacks' ``on_validation_end`` before the module's, so
+    # restoring there would save the EMA weights in place of the raw ones.
+    # ``on_validation_epoch_end`` runs before both.
+    def on_validation_epoch_start(self) -> None:
+        """Swap EMA weights in before the validation steps when enabled."""
         if self.ema is not None:
             self.ema.apply()
 
-    def on_validation_end(self) -> None:
-        """Restore raw diffusion weights after validation when enabled."""
+    def on_validation_epoch_end(self) -> None:
+        """Restore raw diffusion weights before checkpoints are saved, when EMA is enabled."""
         if self.ema is not None:
             self.ema.restore()
+
+    def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        """Store the EMA weights next to the raw weights in the checkpoint.
+
+        The checkpoint's ``state_dict`` holds the raw (trained) weights, which
+        match the saved optimizer state and are needed to resume training. The
+        EMA weights, used for validation, testing and prediction, are stored
+        under ``checkpoint["ema"]``.
+
+        Parameters
+        ----------
+        checkpoint : dict of str to Any
+            Checkpoint dictionary being saved by Lightning.
+        """
+        if self.ema is not None:
+            checkpoint["ema"] = self.ema.state_dict()
+
+    def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        """Restore the EMA weights stored by :meth:`on_save_checkpoint`.
+
+        Parameters
+        ----------
+        checkpoint : dict of str to Any
+            Checkpoint dictionary being loaded by Lightning.
+        """
+        if self.ema is None:
+            return
+        if "ema" in checkpoint:
+            self.ema.load_state_dict(checkpoint["ema"])
+        else:
+            logger.warning(
+                "Checkpoint has no EMA weights; the EMA restarts from the loaded weights. If the checkpoint was saved "
+                "before EMA weights were stored, with validation running more than once per epoch, its state_dict "
+                "holds EMA weights instead of the raw ones."
+            )
 
     def on_test_start(self) -> None:
         """Swap EMA weights in before testing when enabled."""
