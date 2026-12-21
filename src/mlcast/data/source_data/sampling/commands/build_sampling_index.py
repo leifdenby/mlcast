@@ -396,7 +396,10 @@ def _process_chunk(
     frac_wet = wet_count.astype(np.float32) / total_px
     if sat_column is not None:
         with np.errstate(invalid="ignore", divide="ignore"):
-            extra[sat_column] = np.where(valid_count > 0, sat_sum / valid_count, np.nan).astype(np.float32)
+            # The prefix-sum differences leave float32 round-off (about -1e-8 on dry windows that
+            # follow rain); the statistic is a mean of values in [0, 1], so clip to that range.
+            sat_mean = np.clip(sat_sum / np.maximum(valid_count, 1), 0.0, 1.0)
+            extra[sat_column] = np.where(valid_count > 0, sat_mean, np.nan).astype(np.float32)
 
     return {
         "t": idx_t_abs,

@@ -132,7 +132,9 @@ def process_chunk(
     mean_vals = torch.where(valid_count > 0, sum_vals / valid_count, torch.full_like(sum_vals, float("nan")))
     frac_wet = wet_count.to(torch.float32) / total_px
     if sat_column is not None:
-        sat_mean = torch.where(valid_count > 0, sat_sum / valid_count, torch.full_like(sat_sum, float("nan")))
+        # clip the prefix-sum round-off to [0, 1], as the CPU path
+        sat_mean = torch.clamp(sat_sum / valid_count.clamp(min=1), 0.0, 1.0)
+        sat_mean = torch.where(valid_count > 0, sat_mean, torch.full_like(sat_sum, float("nan")))
         extra[sat_column] = sat_mean.to(torch.float32).cpu().numpy()
 
     return {

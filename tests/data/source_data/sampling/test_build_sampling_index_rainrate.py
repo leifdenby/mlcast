@@ -20,6 +20,7 @@ import xarray as xr
 
 from mlcast.data.normalization import ReflectivityScaling
 from mlcast.data.source_data.sampling import ImportanceSelector
+from mlcast.data.source_data.sampling.commands import _sample_stats_gpu
 from mlcast.data.source_data.sampling.commands._rain_rate_columns import RainRateColumns
 from mlcast.data.source_data.sampling.commands.build_sampling_index import (
     _process_chunk,
@@ -406,3 +407,43 @@ def test_importance_selector_reproduces_irene_weights(fp_dbz_zarr: Path, tmp_pat
     probs = irene / irene.max()
     np.testing.assert_array_equal(kept, np.flatnonzero(draws < probs))
     assert 0 < len(kept) < len(index) and probs.min() < 0.5
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_saturated_mean_stays_in_unit_interval_after_rain(device: str) -> None:
+    """Prefix-sum round-off must not push the saturated mean of a dry window that follows heavy
+    rain in the same chunk below 0 (validate-sampling-index requires [0, 1]); it stays near 0."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("no CUDA GPU available")
+    rng = np.random.default_rng(1)
+    data = np.full((4 * DT, H, 2 * W), NO_ECHO_DBZ, dtype=np.float32)
+    data[:DT] = rng.uniform(30.0, 55.0, size=(DT, H, 2 * W))  # rain first, then dry
+    common = dict(
+        t_start_idx=0,
+        max_nan=0,
+        wet_threshold=0.1,
+        deltas=(DT, H, W),
+        steps=(1, H, W),
+        valid_start_mask=np.ones(4 * DT, dtype=bool),
+    )
+    cols = RainRateColumns(saturated_rr_scale=1.0)
+    rr = ReflectivityScaling().reflectivity_to_rainfall_rate(data)
+    if device == "cpu":
+        out = _process_chunk((0, 4 * DT), data=data, scaling=ReflectivityScaling(), rain_rate_columns=cols, **common)
+    else:
+        out = _sample_stats_gpu.process_chunk(
+            (0, 4 * DT),
+            0,
+            rr,
+            common["max_nan"],
+            common["wet_threshold"],
+            common["deltas"],
+            common["steps"],
+            common["valid_start_mask"],
+            torch.device("cuda"),
+            cols,
+        )
+    sat = out["mean_saturated_rr_1"]
+    assert ((sat >= 0) & (sat <= 1)).all()
+    dry = out["t"] >= DT
+    assert dry.any() and (sat[dry] < 1e-6).all()

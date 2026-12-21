@@ -71,7 +71,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - (DMI only, pending upstream) `mlcast build-sampling-index` writes IRENE's sampling statistic: a column
   `mean_saturated_rr_<s>` with the window mean, over its valid pixels and frames, of `1 - exp(-RR / s)`, RR in
   mm/h (via the Z-R relation for reflectivity), as IRENE's released sampler computes it. `--saturated-rr-scale`
-  sets `s` (default 1 mm/h, `none` for no column); it is recorded in the index metadata. @leifdenby
+  sets `s` (default 1 mm/h, `none` for no column); it is recorded in the index metadata. The column is clipped
+  to [0, 1] against the prefix-sum round-off (about 1e-8). @leifdenby
 - (DMI only, pending upstream) `ImportanceSelector(saturate=False)` weights on its column as it is
   (`q_min + mean_weight * s`) instead of `1 - exp(-s / scale)`; the default is unchanged.
   `ImportanceSelector(column="mean_saturated_rr_1", saturate=False, q_min=1e-4, mean_weight=0.1)` gives the
