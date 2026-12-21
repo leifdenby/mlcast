@@ -21,15 +21,28 @@ check can be inspected by eye:
   `q_sample` and the reverse step).
   *Plot:* animation of the reverse chain from pure noise to the clean latent, next to the target;
   error vs diffusion step.
-- [ ] **0.1.2 Analytic Gaussian:** with data ~ N(mu, sigma^2) and the closed-form optimal noise
+- [x] **0.1.2 Analytic Gaussian:** with data ~ N(mu, sigma^2) and the closed-form optimal noise
   predictor, samples have mean mu and variance sigma^2 (checks the stochastic part of sampling).
   *Plot:* histogram of the samples against the target density; sample mean and variance vs
   diffusion step.
-- [ ] **0.1.3 `q_sample` statistics:** for unit-variance input, the variance at each step matches
+  Findings (N(0.5, 0.3^2), exact predictions of the DDIM equations, matched by the samples):
+  - Visiting all 1000 steps gives std 0.297 (eta=1) and 0.298 (eta=0), as it should.
+  - Skipping steps shrinks the spread even with a perfect denoiser: 50 of 1000 steps give std
+    0.274 (eta=0, the latent diffusion config) and 0.252 (eta=1); 10 steps (eta=1) give about 0.16. A
+    higher-order sampler (e.g. PLMS, as in LDCast) should reduce this.
+- [x] **0.1.3 `q_sample` statistics:** for unit-variance input, the variance at each step matches
   the schedule, and the last step is close to N(0, 1) for the configured number of steps.
   *Plot:* signal and noise weights (sqrt(alpha_bar_k), sqrt(1 - alpha_bar_k)) vs step for 100 and
   1000 steps, empirical vs theoretical variance, and a strip of one field noised at selected
   steps.
+  Findings:
+  - `q_sample` matches the schedule at every step. For unit-variance input the total variance is 1
+    whatever the schedule, so the tests check the signal and noise weights separately.
+  - The 1000 steps of the latent diffusion config end in pure noise (signal weight 0.006), but the
+    `DiffusionScheduler` default of 100 steps does not (0.60; 0.36 for 200 steps).
+  - Sampling starts from N(0, 1), so short schedules bias the samples (analytic Gaussian of 0.1.2):
+    100 steps with eta=0 give mean 0.39 and std 0.36 instead of 0.5 and 0.3. To decide: change the
+    default to 1000 steps, or warn when the last step is not close to pure noise.
 
 ### 0.2 Slow tests on synthetic data (mark `slow`, loose thresholds)
 - [ ] **0.2.1 Overfit one batch:** loss close to 0 and near-perfect samples.
