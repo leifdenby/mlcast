@@ -68,6 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `frac_wet_<threshold>` with the share of the window's pixels at or above it, in the same pass as `frac_wet`
   (CPU and GPU). For reflectivity with `--stat-units native` the thresholds are compared in dBZ via the Z-R
   relation. `frac_wet` is unchanged (`> wet_threshold`; on DMI data it equals `frac_wet_0p1`). @leifdenby
+- (DMI only, pending upstream) `mlcast build-sampling-index` writes IRENE's sampling statistic: a column
+  `mean_saturated_rr_<s>` with the window mean, over its valid pixels and frames, of `1 - exp(-RR / s)`, RR in
+  mm/h (via the Z-R relation for reflectivity), as IRENE's released sampler computes it. `--saturated-rr-scale`
+  sets `s` (default 1 mm/h, `none` for no column); it is recorded in the index metadata. @leifdenby
 
 ### Changed
 

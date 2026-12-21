@@ -4,7 +4,8 @@ Scans a Zarr dataset for valid datacube candidates and computes, for each
 one, `nan_count`, `sum`, `mean`, and `frac_wet`, each in O(1) per window
 amortized via a prefix-sum (cumsum) trick, and in the same pass the wet
 fraction per rain-rate threshold (`frac_wet_<threshold>`, the share of pixels
-at or above each threshold in mm/h). For reflectivity data the
+at or above each threshold in mm/h) and IRENE's sampling statistic
+(`mean_saturated_rr_<s>`, the window mean of 1 - exp(-RR / s)). For reflectivity data the
 statistics are by default taken in rain rate (mm/h): each chunk is converted
 with `ReflectivityScaling` (Marshall-Palmer, <= dbz_floor -> 0 mm/h) first,
 so no rain is 0 and `mean` rises with rain from zero; `--stat-units native`
@@ -123,6 +124,16 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "Pass the flag without values for no such columns.",
     )
     parser.add_argument(
+        "--saturated-rr-scale",
+        type=_optional_positive_float,
+        default=1.0,
+        metavar="MM_PER_H",
+        help="IRENE's sampling statistic: a column mean_saturated_rr_<scale> (e.g. mean_saturated_rr_1) with the "
+        "window mean of 1 - exp(-RR / scale) over its valid pixels, RR in mm/h (via the Z-R relation for "
+        "reflectivity). Weight on it with ImportanceSelector(column=..., saturate=False). Default 1 mm/h; "
+        "'none' for no such column.",
+    )
+    parser.add_argument(
         "--stat-units",
         choices=["mm/h", "native"],
         default=None,
@@ -160,6 +171,16 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--data-var", type=str, default="RR", help="Name of the zarr data variable.")
     parser.add_argument("--time-var", type=str, default="time", help="Name of the zarr time variable.")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite output file if it exists.")
+
+
+def _optional_positive_float(value: str) -> float | None:
+    """argparse type: a positive float, or ``None`` for 'none'."""
+    if value.strip().lower() == "none":
+        return None
+    x = float(value)
+    if x <= 0:
+        raise argparse.ArgumentTypeError(f"must be positive or 'none', got {value}")
+    return x
 
 
 def _dim_cumsum_window(
@@ -295,8 +316,10 @@ def _process_chunk(
     Returns the survivors — windows passing the `max_nan`, stride, and
     time-continuity filters — with their `nan_count`, `sum`, `mean`, and
     `frac_wet`, as a dict of numpy arrays matching `SAMPLING_INDEX_SCHEMA`,
-    plus the optional `rain_rate_columns` (the wet fraction per rain-rate
-    threshold), each one more windowed count like `frac_wet`'s.
+    plus the optional `rain_rate_columns`: the wet fraction per rain-rate
+    threshold, each one more windowed count like `frac_wet`'s, and the
+    saturated rain-rate mean, a windowed sum like `sum`'s divided by the
+    window's valid pixel count like `mean`.
 
     The three reductions (nan_count, sum, wet_count) are each computed with
     `_strided_window` and freed before the next, keeping peak memory near a
@@ -357,6 +380,13 @@ def _process_chunk(
         count = _strided_window(above, deltas, dim_lengths, off_t, steps, keep_t)[surv_t, surv_y, surv_x]
         extra[test.column] = count.astype(np.float32) / total_px
         del above
+
+    # --- Pass E (optional): mean of the per-pixel saturated rain rate -------------
+    sat_column = rain_rate_columns.saturated_column if rain_rate_columns is not None else None
+    if sat_column is not None:
+        sat = rain_rate_columns.saturated(chunk, nan_mask)
+        sat_sum = _strided_window(sat, deltas, dim_lengths, off_t, steps, keep_t)[surv_t, surv_y, surv_x]
+        del sat
     del chunk, nan_mask
 
     # Derived stats.
@@ -364,6 +394,9 @@ def _process_chunk(
     with np.errstate(invalid="ignore", divide="ignore"):
         mean_vals = np.where(valid_count > 0, sum_vals / valid_count, np.nan).astype(np.float32)
     frac_wet = wet_count.astype(np.float32) / total_px
+    if sat_column is not None:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            extra[sat_column] = np.where(valid_count > 0, sat_sum / valid_count, np.nan).astype(np.float32)
 
     return {
         "t": idx_t_abs,
@@ -572,6 +605,7 @@ def run(args: argparse.Namespace) -> int:
     try:
         rain_rate_columns = RainRateColumns(
             wet_fraction_thresholds=thresholds,
+            saturated_rr_scale=args.saturated_rr_scale,
             dbz_zr=zr if scaling is None else None,
         )
     except ValueError as e:
@@ -579,6 +613,11 @@ def run(args: argparse.Namespace) -> int:
         return 1
     if thresholds:
         logger.info(f"Wet fraction per rain-rate threshold (mm/h): {', '.join(f'{x:g}' for x in thresholds)}")
+    if rain_rate_columns.saturated_column is not None:
+        logger.info(
+            f"IRENE's sampling statistic: {rain_rate_columns.saturated_column} = window mean of "
+            f"1 - exp(-RR / {args.saturated_rr_scale:g} mm/h)"
+        )
     # The Z-R constants define the mm/h statistics and the rain-rate columns.
     record_zr = zr if (scaling is not None or rain_rate_columns.columns) else None
 
@@ -703,6 +742,7 @@ def run(args: argparse.Namespace) -> int:
         zr_b=record_zr.b if record_zr is not None else None,
         zr_dbz_floor=record_zr.dbz_floor if record_zr is not None else None,
         wet_fraction_thresholds=thresholds,
+        saturated_rr_scale=args.saturated_rr_scale,
     )
     schema = build_schema(metadata)
 
@@ -724,6 +764,8 @@ def run(args: argparse.Namespace) -> int:
     cfg.add_row("Data kind", f"💧  {data_kind}   statistics in {units_str}")
     if thresholds:
         cfg.add_row("Wet fraction", f"🌧️  at or above {', '.join(f'{x:g}' for x in thresholds)} mm/h")
+    if rain_rate_columns.saturated_column is not None:
+        cfg.add_row("Saturated", f"🌧️  {rain_rate_columns.saturated_column}: mean of 1 - exp(-RR / s)")
     cfg.add_row("Device", f"⚡  {device_label}")
     if device == "cuda":
         cfg.add_row("Readers", f"🧵  {n_workers} threads")

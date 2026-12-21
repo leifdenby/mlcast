@@ -12,6 +12,7 @@ stays an optional dependency (the ``gpu`` extra).
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -47,6 +48,21 @@ def _strided_window(
     s = _dim_window(s, 1, w)[:, 0::step_x]
     s = _dim_window(s, 2, h)[:, :, 0::step_y]
     return s
+
+
+def _saturated(cols: RainRateColumns, chunk: torch.Tensor, nan_mask: torch.Tensor) -> torch.Tensor:
+    """Torch twin of `RainRateColumns.saturated`: per-pixel 1 - exp(-RR / s), 0 at `nan_mask`.
+
+    A dBZ chunk is converted as `ReflectivityScaling.reflectivity_to_rainfall_rate` does
+    (values at or below the floor -> 0 mm/h).
+    """
+    rr = chunk
+    if cols.dbz_zr is not None:
+        zr = cols.dbz_zr
+        rr = torch.pow(10.0, (chunk - 10 * math.log10(zr.a)) / (10 * zr.b))
+        rr = torch.where(chunk <= zr.dbz_floor, torch.zeros_like(rr), rr)
+    sat = -torch.expm1(-rr / cols.saturated_rr_scale)
+    return torch.where(nan_mask, torch.zeros_like(sat), sat)
 
 
 def process_chunk(
@@ -102,6 +118,11 @@ def process_chunk(
         above &= ~nan_mask
         count = _strided_window(above.to(torch.int32), deltas, off_t, steps, keep_t)[a, b, c]
         extra[test.column] = (count.to(torch.float32) / total_px).cpu().numpy()
+    # Pass E (optional): mean of the per-pixel saturated rain rate over the valid pixels.
+    sat_column = rain_rate_columns.saturated_column if rain_rate_columns is not None else None
+    if sat_column is not None:
+        sat_sum = _strided_window(_saturated(rain_rate_columns, chunk, nan_mask), deltas, off_t, steps, keep_t)
+        sat_sum = sat_sum[a, b, c]
 
     idx_t_abs = (t_rel_kept[a] + (start_t + t_start_idx)).to(torch.int32)
     idx_y = (b * step_y).to(torch.int32)
@@ -110,6 +131,9 @@ def process_chunk(
     valid_count = (total_px - nan_count).to(torch.float32)
     mean_vals = torch.where(valid_count > 0, sum_vals / valid_count, torch.full_like(sum_vals, float("nan")))
     frac_wet = wet_count.to(torch.float32) / total_px
+    if sat_column is not None:
+        sat_mean = torch.where(valid_count > 0, sat_sum / valid_count, torch.full_like(sat_sum, float("nan")))
+        extra[sat_column] = sat_mean.to(torch.float32).cpu().numpy()
 
     return {
         "t": idx_t_abs.cpu().numpy(),

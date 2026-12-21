@@ -346,6 +346,7 @@ Common flags (`mlcast build-sampling-index -h` lists them all):
 | `--max-nan` | 10000 | Drop any datacube with more NaNs than this |
 | `--wet-threshold` | auto | Wet-pixel threshold; auto = 0.1 mm/h (rain rate) or 7 dBZ (reflectivity) |
 | `--wet-fraction-thresholds` | 0.1 0.3 1 3 10 30 | Wet fraction per rain-rate threshold (mm/h): one `frac_wet_<threshold>` column each (e.g. `frac_wet_0p1`), the share of pixels at or above it; no values for none |
+| `--saturated-rr-scale` | 1 | IRENE's sampling statistic: column `mean_saturated_rr_<s>`, the window mean of `1 - exp(-RR / s)` (s in mm/h); `none` for no column |
 | `--device` | auto | Compute backend: `auto` / `cpu` (bottleneck) / `cuda` |
 | `--workers` | 8 | CPU worker processes, or GPU chunk-reader threads |
 | `--data-var` / `--time-var` | RR / time | Names of the Zarr data and time variables |

@@ -19,6 +19,7 @@ import torch
 import xarray as xr
 
 from mlcast.data.normalization import ReflectivityScaling
+from mlcast.data.source_data.sampling.commands._rain_rate_columns import RainRateColumns
 from mlcast.data.source_data.sampling.commands.build_sampling_index import (
     _process_chunk,
     add_arguments,
@@ -146,7 +147,20 @@ def test_stat_units_native_keeps_dbz(fp_dbz_zarr: Path, tmp_path: Path) -> None:
     """`--stat-units native` gives the old dBZ statistics and the 7 dBZ wet threshold
     (without rain-rate columns, no Z-R constants are recorded)."""
     out = tmp_path / "index.parquet"
-    assert _build(fp_dbz_zarr, out, "--device", "cpu", "--stat-units", "native", "--wet-fraction-thresholds") == 0
+    assert (
+        _build(
+            fp_dbz_zarr,
+            out,
+            "--device",
+            "cpu",
+            "--stat-units",
+            "native",
+            "--wet-fraction-thresholds",
+            "--saturated-rr-scale",
+            "none",
+        )
+        == 0
+    )
 
     params = read_sampling_parameters(str(out))
     assert params.stat_units == "native"
@@ -215,8 +229,10 @@ def test_rain_rate_mean_separates_shower_from_near_dry() -> None:
 def test_gpu_build_matches_cpu(fp_dbz_zarr: Path, tmp_path: Path, stat_units: str) -> None:
     """The GPU path applies the same conversion as the CPU path."""
     cpu, gpu = tmp_path / "cpu.parquet", tmp_path / "gpu.parquet"
-    assert _build(fp_dbz_zarr, cpu, "--device", "cpu", "--stat-units", stat_units) == 0
-    assert _build(fp_dbz_zarr, gpu, "--device", "cuda", "--stat-units", stat_units) == 0
+    # --max-nan 100 keeps windows with NaNs, so the NaN handling of every column is compared
+    common = ("--stat-units", stat_units, "--max-nan", "100")
+    assert _build(fp_dbz_zarr, cpu, "--device", "cpu", *common) == 0
+    assert _build(fp_dbz_zarr, gpu, "--device", "cuda", *common) == 0
     a = pq.read_table(cpu).to_pandas().sort_values(["t", "y", "x"]).reset_index(drop=True)
     b = pq.read_table(gpu).to_pandas().sort_values(["t", "y", "x"]).reset_index(drop=True)
     exact = ["t", "x", "y", "nan_count", "frac_wet", *read_sampling_parameters(str(cpu)).extra_columns]
@@ -250,7 +266,7 @@ def test_wet_fraction_per_threshold_default_columns(fp_dbz_zarr: Path, tmp_path:
     params = read_sampling_parameters(str(out))
     assert params.wet_fraction_thresholds == DEFAULT_WET_FRACTION_THRESHOLDS == (0.1, 0.3, 1.0, 3.0, 10.0, 30.0)
     names = ["frac_wet_0p1", "frac_wet_0p3", "frac_wet_1", "frac_wet_3", "frac_wet_10", "frac_wet_30"]
-    assert pq.read_schema(out).names[-len(names) :] == names
+    assert pq.read_schema(out).names[len(SAMPLING_INDEX_COLUMNS) :][: len(names)] == names
     assert validate_sampling_index(str(out)).ok
 
     index = pq.read_table(out).to_pandas()
@@ -273,7 +289,7 @@ def test_wet_fraction_per_threshold_same_in_dbz(fp_dbz_zarr: Path, tmp_path: Pat
     params = read_sampling_parameters(str(native))
     assert params.stat_units == "native" and params.zr_a == ReflectivityScaling().a
     a, b = pq.read_table(mmh).to_pandas(), pq.read_table(native).to_pandas()
-    cols = list(params.extra_columns)
+    cols = [c for c in params.extra_columns if c.startswith("frac_wet_")]
     assert len(cols) == 6
     pd.testing.assert_frame_equal(a[cols], b[cols])
 
@@ -283,11 +299,89 @@ def test_wet_fraction_thresholds_configurable(fp_dbz_zarr: Path, tmp_path: Path)
     out = tmp_path / "index.parquet"
     assert _build(fp_dbz_zarr, out, "--device", "cpu", "--wet-fraction-thresholds", "0.5", "2") == 0
     assert read_sampling_parameters(str(out)).wet_fraction_thresholds == (0.5, 2.0)
-    assert pq.read_schema(out).names[-2:] == ["frac_wet_0p5", "frac_wet_2"]
+    assert pq.read_schema(out).names[len(SAMPLING_INDEX_COLUMNS) :] == [
+        "frac_wet_0p5",
+        "frac_wet_2",
+        "mean_saturated_rr_1",
+    ]
 
     none = tmp_path / "none.parquet"
-    assert _build(fp_dbz_zarr, none, "--device", "cpu", "--wet-fraction-thresholds") == 0
+    args = ("--device", "cpu", "--wet-fraction-thresholds", "--saturated-rr-scale", "none")
+    assert _build(fp_dbz_zarr, none, *args) == 0
     assert read_sampling_parameters(str(none)).wet_fraction_thresholds == ()
     assert pq.read_schema(none).names == list(SAMPLING_INDEX_COLUMNS)
 
     assert _build(fp_dbz_zarr, tmp_path / "bad.parquet", "--device", "cpu", "--wet-fraction-thresholds", "0") == 1
+
+
+# --- IRENE's sampling statistic: mean of the per-pixel saturated rain rate -------------
+
+
+def _expected_saturated_mean(rain_rate: np.ndarray, rows: pd.DataFrame, scale: float) -> np.ndarray:
+    """Brute force, as IRENE's sampler: nanmean over the window of 1 - exp(-RR / scale)."""
+    out = []
+    for t, y, x in rows[["t", "y", "x"]].itertuples(index=False):
+        cube = rain_rate[t : t + DT, y : y + H, x : x + W].astype(np.float64)
+        out.append(np.nanmean(1.0 - np.exp(-cube / scale)))
+    return np.asarray(out)
+
+
+@pytest.mark.parametrize("stat_units", ["mm/h", "native"])
+def test_saturated_rain_rate_mean(fp_dbz_zarr: Path, tmp_path: Path, stat_units: str) -> None:
+    """`mean_saturated_rr_1` is the window nanmean of 1 - exp(-RR / 1 mm/h), with the scale in the
+    metadata, also when the other statistics stay in dBZ."""
+    out = tmp_path / "index.parquet"
+    # --max-nan 100 keeps the windows over the NaN patch (24 NaNs each)
+    assert _build(fp_dbz_zarr, out, "--device", "cpu", "--stat-units", stat_units, "--max-nan", "100") == 0
+    params = read_sampling_parameters(str(out))
+    assert params.saturated_rr_scale == 1.0
+    assert params.extra_columns[-1] == "mean_saturated_rr_1"
+    assert validate_sampling_index(str(out)).ok
+
+    index = pq.read_table(out).to_pandas()
+    rain_rate = ReflectivityScaling().reflectivity_to_rainfall_rate(_synthetic_dbz())
+    expected = _expected_saturated_mean(rain_rate, index, 1.0)
+    np.testing.assert_allclose(index["mean_saturated_rr_1"], expected, rtol=1e-5, atol=1e-6)
+    # No rain -> 0; the windows with NaNs (lower-left) average over their valid pixels only.
+    dry = index[(index["y"] == 0) & (index["x"] == 0)]
+    assert (dry["mean_saturated_rr_1"] == 0.0).all()
+    assert (index["nan_count"] > 0).any()
+
+
+def test_saturated_rain_rate_scale_configurable(fp_dbz_zarr: Path, tmp_path: Path) -> None:
+    out = tmp_path / "index.parquet"
+    assert _build(fp_dbz_zarr, out, "--device", "cpu", "--saturated-rr-scale", "0.5") == 0
+    assert read_sampling_parameters(str(out)).saturated_rr_scale == 0.5
+    index = pq.read_table(out).to_pandas()
+    rain_rate = ReflectivityScaling().reflectivity_to_rainfall_rate(_synthetic_dbz())
+    expected = _expected_saturated_mean(rain_rate, index, 0.5)
+    np.testing.assert_allclose(index["mean_saturated_rr_0p5"], expected, rtol=1e-5, atol=1e-6)
+    with pytest.raises(SystemExit):
+        _build(fp_dbz_zarr, tmp_path / "bad.parquet", "--device", "cpu", "--saturated-rr-scale", "0")
+
+
+def test_saturated_mean_separates_shower_from_widespread_light_rain() -> None:
+    """The case where IRENE's statistic and the saturated cube mean disagree: a window that is
+    10% at 40 dBZ (12 mm/h) scores high on the cube mean, low on the per-pixel saturated mean."""
+    zr = ReflectivityScaling()
+    shower = np.full((DT, H, W), NO_ECHO_DBZ, dtype=np.float32)
+    shower.reshape(-1)[: shower.size // 10] = 40.0
+    light = np.full((DT, H, W), 23.0, dtype=np.float32)  # about 1 mm/h everywhere
+    data = np.concatenate([shower, light], axis=2)
+    out = _process_chunk(
+        (0, DT),
+        t_start_idx=0,
+        data=data,
+        max_nan=0,
+        wet_threshold=0.1,
+        deltas=(DT, H, W),
+        steps=(1, H, W),
+        valid_start_mask=np.ones(DT, dtype=bool),
+        scaling=zr,
+        rain_rate_columns=RainRateColumns(saturated_rr_scale=1.0),
+    )
+    cube_mean_saturated = 1 - np.exp(-out["mean"])
+    assert cube_mean_saturated[0] > cube_mean_saturated[1]
+    assert out["mean_saturated_rr_1"][0] == pytest.approx(0.1, abs=0.002)
+    assert out["mean_saturated_rr_1"][1] == pytest.approx(1 - np.exp(-out["mean"][1]), rel=1e-5)
+    assert out["mean_saturated_rr_1"][0] < out["mean_saturated_rr_1"][1]
