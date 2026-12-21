@@ -26,7 +26,6 @@ from mlcast.models.diffusion.diagnostics import (
     plot_reverse_chain_errors,
     predict_ddim_gaussian_sample_statistics,
     run_reverse_chain,
-    run_reverse_chain_statistics,
     save_reverse_chain_animation,
 )
 from mlcast.models.diffusion.scheduler import extract_schedule_value
@@ -172,23 +171,20 @@ def test_analytic_gaussian_denoiser_samples_data_distribution(plot_dir: Path | N
     net = build_analytic_gaussian_diffusion_net(mean=GAUSSIAN_MEAN, std=GAUSSIAN_STD, n_diffusion_steps=1000)
     sampler = DDIMSampler(net, n_sampling_steps=None, eta=eta)
 
-    statistics = run_reverse_chain_statistics(
-        sampler, torch.zeros(GAUSSIAN_SAMPLE_SHAPE), output_shape=GAUSSIAN_SAMPLE_SHAPE
-    )
+    chain = run_reverse_chain(sampler, torch.zeros(GAUSSIAN_SAMPLE_SHAPE), output_shape=GAUSSIAN_SAMPLE_SHAPE)
 
-    assert abs(float(statistics.final_latent.mean()) - GAUSSIAN_MEAN) < 0.01
-    assert abs(float(statistics.final_latent.std()) - GAUSSIAN_STD) < 0.01
+    assert abs(float(chain.final_latent.mean()) - GAUSSIAN_MEAN) < 0.01
+    assert abs(float(chain.final_latent.std()) - GAUSSIAN_STD) < 0.01
     if eta == 1.0:
-        alpha_bar = net.alphas_cumprod.double()[statistics.steps]
+        alpha_bar = net.alphas_cumprod.double()[chain.steps]
         expected_means = torch.sqrt(alpha_bar) * GAUSSIAN_MEAN
         expected_stds = torch.sqrt(alpha_bar * GAUSSIAN_STD**2 + 1 - alpha_bar)
-        torch.testing.assert_close(
-            torch.tensor(statistics.means, dtype=torch.float64), expected_means, atol=0.01, rtol=0
-        )
-        torch.testing.assert_close(torch.tensor(statistics.stds, dtype=torch.float64), expected_stds, atol=0.01, rtol=0)
+        noisy_latents = chain.noisy_latents.flatten(start_dim=1).double()
+        torch.testing.assert_close(noisy_latents.mean(dim=1), expected_means, atol=0.01, rtol=0)
+        torch.testing.assert_close(noisy_latents.std(dim=1), expected_stds, atol=0.01, rtol=0)
 
     if plot_dir is not None:
-        plot_gaussian_sampling_statistics(statistics, net.alphas_cumprod, GAUSSIAN_MEAN, GAUSSIAN_STD).savefig(
+        plot_gaussian_sampling_statistics(chain, net.alphas_cumprod, GAUSSIAN_MEAN, GAUSSIAN_STD).savefig(
             plot_dir / f"0.1.2_analytic_gaussian_sampling_eta_{eta:g}.png"
         )
 

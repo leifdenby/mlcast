@@ -114,41 +114,36 @@ def build_oracle_diffusion_net(
     )
 
 
-class AnalyticGaussianDenoiser(nn.Module):
-    """Optimal noise predictor for Gaussian data, in closed form.
+class AnalyticGaussianDenoiser(OracleDenoiser):
+    """Optimal noise predictor for a Gaussian clean latent, in closed form.
 
     If every element of the clean latent is drawn independently from
-    ``N(mean, std**2)``, the forward process
-    ``x_k = sqrt(alpha_bar_k) * x_0 + sqrt(1 - alpha_bar_k) * noise`` makes
-    ``x_k`` and the noise jointly Gaussian. The noise predictor that minimises
-    the training loss (the MSE to the true noise) is then the conditional mean
+    ``N(mean, std**2)``, the noise predictor that minimises the training loss
+    (the MSE to the true noise) is the conditional mean
 
     ``E[noise | x_k] = sqrt(1 - alpha_bar_k) * (x_k - sqrt(alpha_bar_k) * mean)
     / (alpha_bar_k * std**2 + 1 - alpha_bar_k)``,
 
-    i.e. what a perfectly trained network would return. Unlike
-    :class:`OracleDenoiser`, it does not know which clean latent a noisy latent
-    came from, so a sampler driven by it has to produce the whole data
-    distribution, which tests the stochastic part of sampling.
+    i.e. what a perfectly trained network would return. This is the prediction
+    of an :class:`OracleDenoiser` whose clean latent is ``mean`` everywhere,
+    times the share of the variance of ``x_k`` that is due to noise. For
+    ``std = 0`` the two are the same. For ``std > 0`` this denoiser does not
+    know which clean latent a noisy latent came from, so a sampler driven by it
+    has to produce the whole distribution of clean latents.
 
     Parameters
     ----------
     mean : float
-        Mean of the Gaussian data distribution.
+        Mean of the clean latent.
     std : float
-        Standard deviation of the Gaussian data distribution.
+        Standard deviation of the clean latent.
     scheduler : DiffusionScheduler
         The noise schedule, which must match the one used by the sampler.
     """
 
     def __init__(self, mean: float, std: float, scheduler: DiffusionScheduler) -> None:
-        super().__init__()
-        if std <= 0:
-            raise ValueError(f"std ({std}) must be positive.")
-        self.mean = mean
+        super().__init__(clean_latent=torch.full((1, 1, 1, 1, 1), mean), scheduler=scheduler)
         self.std = std
-        for name, value in scheduler.buffers(device=torch.device("cpu")).items():
-            self.register_buffer(name, value)
 
     @jaxtyped(typechecker=beartype)
     def forward(
@@ -174,11 +169,8 @@ class AnalyticGaussianDenoiser(nn.Module):
             Conditional mean of the noise given ``noisy``.
         """
         alpha_bar = extract_schedule_value(self.alphas_cumprod, diffusion_step_index, noisy.shape)
-        return (
-            torch.sqrt(1 - alpha_bar)
-            * (noisy - torch.sqrt(alpha_bar) * self.mean)
-            / (alpha_bar * self.std**2 + 1 - alpha_bar)
-        )
+        noise_share = (1 - alpha_bar) / (alpha_bar * self.std**2 + 1 - alpha_bar)
+        return noise_share * super().forward(noisy, diffusion_step_index, context)
 
 
 def build_analytic_gaussian_diffusion_net(mean: float, std: float, n_diffusion_steps: int) -> LatentDiffusionNet:
@@ -261,81 +253,8 @@ def predict_ddim_gaussian_sample_statistics(sampler: DDIMSampler, mean: float, s
     raise ValueError("The sampler visits no diffusion steps.")
 
 
-@dataclass
-class ReverseChainStatistics:
-    """Summary statistics of the noisy latent along one run of the reverse process.
-
-    Unlike :class:`ReverseChain`, only the mean and standard deviation over all
-    elements are kept at each step, so long chains on large latents fit in
-    memory.
-
-    Attributes
-    ----------
-    steps : list of int
-        Diffusion step denoised at each record, from the last step down to 0.
-    means : list of float
-        Mean of the noisy latent at each recorded step.
-    stds : list of float
-        Standard deviation of the noisy latent at each recorded step.
-    final_latent : torch.Tensor
-        The sampler's output.
-    """
-
-    steps: list[int]
-    means: list[float]
-    stds: list[float]
-    final_latent: torch.Tensor
-
-
-def run_reverse_chain_statistics(
-    sampler: BaseDiffusionSampler,
-    input_latents: Float[torch.Tensor, "batch latent_channels input_steps height width"],
-    output_shape: tuple[int, int, int, int, int],
-) -> ReverseChainStatistics:
-    """Run a sampler and record the mean and standard deviation of every reverse step.
-
-    Parameters
-    ----------
-    sampler : BaseDiffusionSampler
-        Sampler (with its diffusion network) to run.
-    input_latents : Float[torch.Tensor, "batch latent_channels input_steps height width"]
-        Encoded input-history latents.
-    output_shape : tuple of int
-        Shape of the forecast latent, ``(batch, channels, forecast_steps, height, width)``.
-
-    Returns
-    -------
-    ReverseChainStatistics
-        The recorded statistics and the final sample.
-    """
-    steps: list[int] = []
-    means: list[float] = []
-    stds: list[float] = []
-
-    def record_step(step: int, noisy_latent: torch.Tensor, predicted_clean_latent: torch.Tensor) -> None:
-        """Store the statistics of one reverse step.
-
-        Parameters
-        ----------
-        step : int
-            Diffusion step being denoised.
-        noisy_latent : torch.Tensor
-            Noisy latent at that step.
-        predicted_clean_latent : torch.Tensor
-            Clean latent predicted from it; unused.
-        """
-        del predicted_clean_latent
-        steps.append(step)
-        means.append(float(noisy_latent.mean()))
-        stds.append(float(noisy_latent.std()))
-
-    with torch.no_grad():
-        final_latent = sampler.sample(input_latents, output_shape, step_callback=record_step)
-    return ReverseChainStatistics(steps=steps, means=means, stds=stds, final_latent=final_latent)
-
-
 def plot_gaussian_sampling_statistics(
-    statistics: ReverseChainStatistics,
+    chain: "ReverseChain",
     alphas_cumprod: torch.Tensor,
     mean: float,
     std: float,
@@ -344,8 +263,8 @@ def plot_gaussian_sampling_statistics(
 
     Parameters
     ----------
-    statistics : ReverseChainStatistics
-        Recorded reverse-chain statistics, sampled with an
+    chain : ReverseChain
+        Recorded reverse chain, sampled with an
         :class:`AnalyticGaussianDenoiser`.
     alphas_cumprod : torch.Tensor
         Cumulative products of the noise schedule, ``alpha_bar_k`` for every
@@ -366,8 +285,9 @@ def plot_gaussian_sampling_statistics(
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
 
-    samples = statistics.final_latent.flatten().cpu().numpy()
-    alpha_bar = alphas_cumprod.double().cpu()[statistics.steps]
+    samples = chain.final_latent.flatten().cpu().numpy()
+    alpha_bar = alphas_cumprod.double().cpu()[chain.steps]
+    noisy_latents = chain.noisy_latents.flatten(start_dim=1).cpu()
     expected_means = (torch.sqrt(alpha_bar) * mean).tolist()
     expected_stds = torch.sqrt(alpha_bar * std**2 + 1 - alpha_bar).tolist()
 
@@ -384,11 +304,11 @@ def plot_gaussian_sampling_statistics(
     ax_hist.set_title(f"samples: mean {samples.mean():.3f}, std {samples.std():.3f}")
     ax_hist.legend()
 
-    ax_chain.plot(statistics.steps, statistics.means, color="C0", label="sample mean")
-    ax_chain.plot(statistics.steps, expected_means, color="C0", linestyle="--", label="forward-process mean")
-    ax_chain.plot(statistics.steps, statistics.stds, color="C1", label="sample std")
-    ax_chain.plot(statistics.steps, expected_stds, color="C1", linestyle="--", label="forward-process std")
-    ax_chain.set_xlim(max(statistics.steps), min(statistics.steps))
+    ax_chain.plot(chain.steps, noisy_latents.mean(dim=1).numpy(), color="C0", label="sample mean")
+    ax_chain.plot(chain.steps, expected_means, color="C0", linestyle="--", label="forward-process mean")
+    ax_chain.plot(chain.steps, noisy_latents.std(dim=1).numpy(), color="C1", label="sample std")
+    ax_chain.plot(chain.steps, expected_stds, color="C1", linestyle="--", label="forward-process std")
+    ax_chain.set_xlim(max(chain.steps), min(chain.steps))
     ax_chain.set_xlabel("diffusion step $k$ (sampling runs left to right)")
     ax_chain.set_title("noisy latent $x_k$ along the reverse chain")
     ax_chain.legend()
