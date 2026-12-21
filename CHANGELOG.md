@@ -59,6 +59,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ("trainlike") subset, next to persistence and always-dry reference forecasts. `--check bins` scores
   checkpoints per rain-intensity bin of the index `mean` (equal windows per bin) and writes a CSV for
   loss-against-step curves per bin. @leifdenby
+- (DMI only, pending upstream) Sampling-index metadata schema version 3: `wet_fraction_thresholds` (mm/h) and
+  `saturated_rr_scale` (mm/h) record the optional `frac_wet_<threshold>` and `mean_saturated_rr_<scale>`
+  columns (numbers spelled without dots, e.g. `frac_wet_0p1`); `validate-sampling-index` checks they are present
+  and in [0, 1]. An index before v3 has neither. @leifdenby
 
 ### Changed
 

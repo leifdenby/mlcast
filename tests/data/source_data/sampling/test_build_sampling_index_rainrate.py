@@ -119,7 +119,7 @@ def test_reflectivity_stats_default_to_rain_rate(fp_dbz_zarr: Path, tmp_path: Pa
 
     params = read_sampling_parameters(str(out))
     scaling = ReflectivityScaling()
-    assert params.schema_version == SCHEMA_VERSION == 2
+    assert params.schema_version == SCHEMA_VERSION == 3
     assert params.stat_units == "mm/h"
     assert (params.zr_a, params.zr_b, params.zr_dbz_floor) == (scaling.a, scaling.b, scaling.dbz_floor)
     assert params.wet_threshold == pytest.approx(0.1)

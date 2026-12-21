@@ -34,7 +34,10 @@ from pydantic import (
 
 # v2 added `stat_units` and the Z-R constants (`zr_a`, `zr_b`, `zr_dbz_floor`);
 # a v1 index has none of them and its statistics are in the data's native units.
-SCHEMA_VERSION = 2
+# v3 added `wet_fraction_thresholds` and `saturated_rr_scale`, which name the
+# optional `frac_wet_<threshold>` and `mean_saturated_rr_<scale>` columns; an
+# index before v3 has neither.
+SCHEMA_VERSION = 3
 # On-disk key of the sampling parameters in the parquet schema metadata. The
 # value predates the "sampling index" naming and is kept so that indexes built
 # before the rename stay readable.
@@ -55,6 +58,33 @@ SAMPLING_INDEX_SCHEMA: pa.Schema = pa.schema(
 
 #: Column names in canonical order, derived from SAMPLING_INDEX_SCHEMA.
 SAMPLING_INDEX_COLUMNS: tuple[str, ...] = tuple(SAMPLING_INDEX_SCHEMA.names)
+
+
+def _number_label(value: float) -> str:
+    """Spell a positive number for a column name without dots: 0.1 -> ``0p1``, 30 -> ``30``."""
+    return f"{value:g}".replace(".", "p")
+
+
+def wet_fraction_column(threshold: float) -> str:
+    """Column name of the wet fraction at a rain-rate threshold (mm/h).
+
+    Examples
+    --------
+    >>> wet_fraction_column(0.1), wet_fraction_column(30.0)
+    ('frac_wet_0p1', 'frac_wet_30')
+    """
+    return f"frac_wet_{_number_label(threshold)}"
+
+
+def saturated_rr_column(scale: float) -> str:
+    """Column name of the window mean of ``1 - exp(-RR / scale)`` (scale in mm/h).
+
+    Examples
+    --------
+    >>> saturated_rr_column(1.0), saturated_rr_column(0.5)
+    ('mean_saturated_rr_1', 'mean_saturated_rr_0p5')
+    """
+    return f"mean_saturated_rr_{_number_label(scale)}"
 
 
 class SamplingParameters(BaseModel):
@@ -93,6 +123,14 @@ class SamplingParameters(BaseModel):
     zr_a: PositiveFloat | None = None
     zr_b: PositiveFloat | None = None
     zr_dbz_floor: float | None = None
+    # Wet fraction per rain-rate threshold: one `frac_wet_<threshold>` column per
+    # entry, the share of the window's pixels with a rain rate at or above the
+    # threshold (mm/h; for reflectivity data via the Z-R constants above).
+    wet_fraction_thresholds: tuple[PositiveFloat, ...] = ()
+    # IRENE's sampling statistic: the `mean_saturated_rr_<scale>` column holds the
+    # window mean of 1 - exp(-RR / scale) over its valid pixels (scale in mm/h);
+    # None if the index has no such column.
+    saturated_rr_scale: PositiveFloat | None = None
     schema_version: int = SCHEMA_VERSION
 
     @property
@@ -106,6 +144,14 @@ class SamplingParameters(BaseModel):
         if self.stat_units == "mm/h":
             return "mm/h"
         return self.units or ("dBZ" if self.data_kind == "reflectivity" else "?")
+
+    @property
+    def extra_columns(self) -> tuple[str, ...]:
+        """Names of the optional float32 columns this index carries, in on-disk order."""
+        names = tuple(wet_fraction_column(thr) for thr in self.wet_fraction_thresholds)
+        if self.saturated_rr_scale is not None:
+            names += (saturated_rr_column(self.saturated_rr_scale),)
+        return names
 
     @property
     def has_reflectivity_stats(self) -> bool:
@@ -123,18 +169,32 @@ class SamplingParameters(BaseModel):
             raise ValueError("stat_units 'mm/h' on reflectivity data needs the Z-R constants zr_a, zr_b, zr_dbz_floor")
         if self.stat_units == "mm/h" and self.data_kind == "rainrate":
             raise ValueError("stat_units 'mm/h' is only for reflectivity data; rain-rate data is already 'native'")
+        rain_rate_columns = bool(self.wet_fraction_thresholds) or self.saturated_rr_scale is not None
+        if rain_rate_columns and self.data_kind == "reflectivity" and None in zr:
+            raise ValueError(
+                "rain-rate columns (wet_fraction_thresholds, saturated_rr_scale) on reflectivity data need "
+                "the Z-R constants zr_a, zr_b, zr_dbz_floor"
+            )
+        names = [wet_fraction_column(thr) for thr in self.wet_fraction_thresholds]
+        if len(set(names)) != len(names):
+            raise ValueError(f"wet_fraction_thresholds give duplicate column names: {names}")
         return self
 
 
 def build_schema(metadata: SamplingParameters) -> pa.Schema:
-    """Return SAMPLING_INDEX_SCHEMA with this file's metadata attached.
+    """Return SAMPLING_INDEX_SCHEMA, plus this file's optional columns, with its metadata attached.
 
-    This is what the selector hands to its ``ParquetWriter`` so the column
-    layout and the metadata payload come from one place.
+    The optional float32 columns (``metadata.extra_columns``: the wet fraction per
+    rain-rate threshold and the saturated rain-rate mean) follow the canonical
+    ones. This is what ``build-sampling-index`` hands to its ``ParquetWriter``
+    so the column layout and the metadata payload come from one place.
     """
     payload = metadata.model_dump(mode="json")
     encoded = {SAMPLING_PARAMETERS_KEY: json.dumps(payload, sort_keys=True).encode()}
-    return SAMPLING_INDEX_SCHEMA.with_metadata(encoded)
+    schema = SAMPLING_INDEX_SCHEMA
+    for name in metadata.extra_columns:
+        schema = schema.append(pa.field(name, pa.float32()))
+    return schema.with_metadata(encoded)
 
 
 def read_sampling_parameters(path: str) -> SamplingParameters:
@@ -202,6 +262,14 @@ def validate_sampling_index(path: str, *, check_data: bool = True) -> Validation
         if name in actual and actual[name] != expected:
             report.errors.append(f"column {name!r} has dtype {actual[name]}, expected {expected}")
 
+    extra = list(meta.extra_columns) if meta is not None else []
+    missing_extra = [c for c in extra if c not in actual]
+    if missing_extra:
+        report.errors.append(f"missing columns named in the metadata: {missing_extra}")
+    for name in extra:
+        if name in actual and actual[name] != pa.float32():
+            report.errors.append(f"column {name!r} has dtype {actual[name]}, expected float")
+
     if not check_data or missing:
         return report
 
@@ -232,5 +300,15 @@ def validate_sampling_index(path: str, *, check_data: bool = True) -> Validation
     for name in ("sum", "mean", "frac_wet"):
         if np.isinf(cols[name]).any():
             report.errors.append(f"column {name!r} contains +/-inf")
+
+    # Wet fractions and the saturated mean are shares in [0, 1] (a window without
+    # any valid pixel has a NaN saturated mean, as it has a NaN `mean`).
+    present_extra = [c for c in extra if c in actual]
+    if present_extra:
+        extra_table = pq.read_table(path, columns=present_extra)
+        for name in present_extra:
+            values = extra_table.column(name).to_numpy()
+            if (~((values >= 0.0) & (values <= 1.0)) & ~np.isnan(values)).any():
+                report.errors.append(f"column {name!r} has values outside [0, 1]")
 
     return report
