@@ -20,6 +20,8 @@ import torch
 if TYPE_CHECKING:
     from numpy.typing import NDArray
 
+    from ._rain_rate_columns import RainRateColumns
+
 
 def _dim_window(a: torch.Tensor, dim: int, delta: int) -> torch.Tensor:
     """Sliding-window sum of size `delta` along `dim` (output len = n-delta+1)."""
@@ -57,10 +59,12 @@ def process_chunk(
     steps: tuple[int, int, int],
     valid_start_mask: NDArray[np.bool_],
     device: torch.device,
+    rain_rate_columns: RainRateColumns | None = None,
 ) -> dict[str, NDArray]:
     """GPU twin of `build_sampling_index._process_chunk`. `chunk_np` is read on the CPU; this
-    moves it to `device`, computes the strided stats, and returns CPU numpy
-    arrays in the same column layout as the CPU path.
+    moves it to `device`, computes the strided stats (and the optional
+    `rain_rate_columns`), and returns CPU numpy arrays in the same column layout
+    as the CPU path.
     """
     start_t, end_t = time_range
     # Data axes follow the MLCast source-data spec (§4.3): (time, y=height, x=width).
@@ -90,6 +94,15 @@ def process_chunk(
     sum_vals = _strided_window(chunk, deltas, off_t, steps, keep_t)[a, b, c]
     wet_count = _strided_window((chunk > wet_threshold).to(torch.int32), deltas, off_t, steps, keep_t)[a, b, c]
 
+    # Pass D (optional): wet fraction per rain-rate threshold, as pass C with `>=`
+    # in the chunk's units, NaN pixels excluded explicitly (0 can pass in dBZ).
+    extra: dict[str, NDArray] = {}
+    for test in rain_rate_columns.threshold_tests if rain_rate_columns is not None else ():
+        above = (chunk > test.threshold) if test.strict else (chunk >= test.threshold)
+        above &= ~nan_mask
+        count = _strided_window(above.to(torch.int32), deltas, off_t, steps, keep_t)[a, b, c]
+        extra[test.column] = (count.to(torch.float32) / total_px).cpu().numpy()
+
     idx_t_abs = (t_rel_kept[a] + (start_t + t_start_idx)).to(torch.int32)
     idx_y = (b * step_y).to(torch.int32)
     idx_x = (c * step_x).to(torch.int32)
@@ -106,4 +119,5 @@ def process_chunk(
         "sum": sum_vals.to(torch.float32).cpu().numpy(),
         "mean": mean_vals.to(torch.float32).cpu().numpy(),
         "frac_wet": frac_wet.cpu().numpy(),
+        **extra,
     }

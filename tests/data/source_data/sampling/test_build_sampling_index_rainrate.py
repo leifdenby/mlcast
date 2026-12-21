@@ -24,7 +24,14 @@ from mlcast.data.source_data.sampling.commands.build_sampling_index import (
     add_arguments,
     run,
 )
-from mlcast.data.source_data.sampling.sampling_index_spec import SCHEMA_VERSION, read_sampling_parameters
+from mlcast.data.source_data.sampling.sampling_index_spec import (
+    SAMPLING_INDEX_COLUMNS,
+    SCHEMA_VERSION,
+    read_sampling_parameters,
+    validate_sampling_index,
+    wet_fraction_column,
+)
+from mlcast.data.source_data.sampling.units import DEFAULT_WET_FRACTION_THRESHOLDS
 
 NO_ECHO_DBZ = -32.0
 T_TOTAL, NY, NX = 12, 32, 32
@@ -136,9 +143,10 @@ def test_reflectivity_stats_default_to_rain_rate(fp_dbz_zarr: Path, tmp_path: Pa
 
 
 def test_stat_units_native_keeps_dbz(fp_dbz_zarr: Path, tmp_path: Path) -> None:
-    """`--stat-units native` gives the old dBZ statistics and the 7 dBZ wet threshold."""
+    """`--stat-units native` gives the old dBZ statistics and the 7 dBZ wet threshold
+    (without rain-rate columns, no Z-R constants are recorded)."""
     out = tmp_path / "index.parquet"
-    assert _build(fp_dbz_zarr, out, "--device", "cpu", "--stat-units", "native") == 0
+    assert _build(fp_dbz_zarr, out, "--device", "cpu", "--stat-units", "native", "--wet-fraction-thresholds") == 0
 
     params = read_sampling_parameters(str(out))
     assert params.stat_units == "native"
@@ -211,8 +219,75 @@ def test_gpu_build_matches_cpu(fp_dbz_zarr: Path, tmp_path: Path, stat_units: st
     assert _build(fp_dbz_zarr, gpu, "--device", "cuda", "--stat-units", stat_units) == 0
     a = pq.read_table(cpu).to_pandas().sort_values(["t", "y", "x"]).reset_index(drop=True)
     b = pq.read_table(gpu).to_pandas().sort_values(["t", "y", "x"]).reset_index(drop=True)
-    exact = ["t", "x", "y", "nan_count", "frac_wet"]
+    exact = ["t", "x", "y", "nan_count", "frac_wet", *read_sampling_parameters(str(cpu)).extra_columns]
+    assert len(exact) > 5
     pd.testing.assert_frame_equal(a[exact], b[exact])
     np.testing.assert_allclose(a["mean"], b["mean"], rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(a["sum"], b["sum"], rtol=1e-5, atol=1e-3)
     assert read_sampling_parameters(str(gpu)) == read_sampling_parameters(str(cpu))
+
+
+# --- Wet fraction per rain-rate threshold ---------------------------------------
+
+
+def _expected_wet_fractions(rain_rate: np.ndarray, rows: pd.DataFrame, thresholds: tuple[float, ...]) -> pd.DataFrame:
+    """Brute-force share of each window's pixels (NaN included in the count) with rain rate >= threshold."""
+    out: dict[str, list[float]] = {wet_fraction_column(thr): [] for thr in thresholds}
+    for t, y, x in rows[["t", "y", "x"]].itertuples(index=False):
+        cube = rain_rate[t : t + DT, y : y + H, x : x + W]
+        for thr in thresholds:
+            out[wet_fraction_column(thr)].append((np.nan_to_num(cube, nan=-1.0) >= thr).sum() / cube.size)
+    return pd.DataFrame(out)
+
+
+def test_wet_fraction_per_threshold_default_columns(fp_dbz_zarr: Path, tmp_path: Path) -> None:
+    """By default, one `frac_wet_<threshold>` column per default threshold, recorded in the
+    metadata, each the share of pixels at or above the threshold in mm/h; the 0.1 mm/h column
+    equals `frac_wet`."""
+    out = tmp_path / "index.parquet"
+    assert _build(fp_dbz_zarr, out, "--device", "cpu") == 0
+
+    params = read_sampling_parameters(str(out))
+    assert params.wet_fraction_thresholds == DEFAULT_WET_FRACTION_THRESHOLDS == (0.1, 0.3, 1.0, 3.0, 10.0, 30.0)
+    names = ["frac_wet_0p1", "frac_wet_0p3", "frac_wet_1", "frac_wet_3", "frac_wet_10", "frac_wet_30"]
+    assert pq.read_schema(out).names[-len(names) :] == names
+    assert validate_sampling_index(str(out)).ok
+
+    index = pq.read_table(out).to_pandas()
+    rain_rate = ReflectivityScaling().reflectivity_to_rainfall_rate(_synthetic_dbz())
+    expected = _expected_wet_fractions(rain_rate, index, DEFAULT_WET_FRACTION_THRESHOLDS)
+    for name in names:
+        np.testing.assert_array_equal(index[name].to_numpy(), expected[name].to_numpy(np.float32), err_msg=name)
+    np.testing.assert_array_equal(index["frac_wet_0p1"], index["frac_wet"])
+    # The shower corner has rain in the higher bins, the weak-echo corner only below 0.3 mm/h.
+    assert index["frac_wet_10"].max() > 0
+    weak = index[(index["y"] == 0) & (index["x"] == 16)]
+    assert len(weak) > 0 and (weak["frac_wet_0p3"] == 0).all()
+
+
+def test_wet_fraction_per_threshold_same_in_dbz(fp_dbz_zarr: Path, tmp_path: Path) -> None:
+    """With dBZ statistics the thresholds are compared in dBZ and give the same columns."""
+    mmh, native = tmp_path / "mmh.parquet", tmp_path / "native.parquet"
+    assert _build(fp_dbz_zarr, mmh, "--device", "cpu") == 0
+    assert _build(fp_dbz_zarr, native, "--device", "cpu", "--stat-units", "native") == 0
+    params = read_sampling_parameters(str(native))
+    assert params.stat_units == "native" and params.zr_a == ReflectivityScaling().a
+    a, b = pq.read_table(mmh).to_pandas(), pq.read_table(native).to_pandas()
+    cols = list(params.extra_columns)
+    assert len(cols) == 6
+    pd.testing.assert_frame_equal(a[cols], b[cols])
+
+
+def test_wet_fraction_thresholds_configurable(fp_dbz_zarr: Path, tmp_path: Path) -> None:
+    """`--wet-fraction-thresholds` sets the columns; without values there are none."""
+    out = tmp_path / "index.parquet"
+    assert _build(fp_dbz_zarr, out, "--device", "cpu", "--wet-fraction-thresholds", "0.5", "2") == 0
+    assert read_sampling_parameters(str(out)).wet_fraction_thresholds == (0.5, 2.0)
+    assert pq.read_schema(out).names[-2:] == ["frac_wet_0p5", "frac_wet_2"]
+
+    none = tmp_path / "none.parquet"
+    assert _build(fp_dbz_zarr, none, "--device", "cpu", "--wet-fraction-thresholds") == 0
+    assert read_sampling_parameters(str(none)).wet_fraction_thresholds == ()
+    assert pq.read_schema(none).names == list(SAMPLING_INDEX_COLUMNS)
+
+    assert _build(fp_dbz_zarr, tmp_path / "bad.parquet", "--device", "cpu", "--wet-fraction-thresholds", "0") == 1

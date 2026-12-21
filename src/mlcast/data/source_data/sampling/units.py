@@ -47,6 +47,11 @@ DEFAULT_WET_THRESHOLD = {
     "reflectivity": 7.0,
 }
 
+# Rain-rate thresholds (mm/h) of the wet fraction per rain-rate threshold
+# (`frac_wet_<threshold>` columns of the sampling index): drizzle (0.1) to
+# heavy rain (30 mm/h), about half a decade apart.
+DEFAULT_WET_FRACTION_THRESHOLDS = (0.1, 0.3, 1.0, 3.0, 10.0, 30.0)
+
 
 def _normalize_units(units: str | None) -> str:
     if not units:

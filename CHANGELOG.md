@@ -63,6 +63,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `saturated_rr_scale` (mm/h) record the optional `frac_wet_<threshold>` and `mean_saturated_rr_<scale>`
   columns (numbers spelled without dots, e.g. `frac_wet_0p1`); `validate-sampling-index` checks they are present
   and in [0, 1]. An index before v3 has neither. @leifdenby
+- (DMI only, pending upstream) `mlcast build-sampling-index` writes the wet fraction per rain-rate threshold:
+  for each threshold of `--wet-fraction-thresholds` (mm/h, default 0.1 0.3 1 3 10 30), a column
+  `frac_wet_<threshold>` with the share of the window's pixels at or above it, in the same pass as `frac_wet`
+  (CPU and GPU). For reflectivity with `--stat-units native` the thresholds are compared in dBZ via the Z-R
+  relation. `frac_wet` is unchanged (`> wet_threshold`; on DMI data it equals `frac_wet_0p1`). @leifdenby
 
 ### Changed
 
