@@ -159,3 +159,20 @@ def test_no_warning_when_statistics_suit_the_selector(
 ) -> None:
     selector.check_index(params)
     assert warnings_logged == []
+
+
+def test_importance_selector_without_saturation_uses_the_column_as_is() -> None:
+    """`saturate=False`: w = q_min + mean_weight * s, kept with probability w / w.max."""
+    s = np.linspace(0.0, 0.8, 2000)
+    pool = pd.DataFrame({"t": np.arange(len(s)), "x": 0, "y": 0, "mean_saturated_rr_1": s})
+    selector = ImportanceSelector(column="mean_saturated_rr_1", saturate=False, q_min=1e-4, mean_weight=0.1)
+    kept = selector.select(pool, np.random.default_rng(3))
+    w = 1e-4 + 0.1 * s
+    expected = np.flatnonzero(np.random.default_rng(3).random(len(s)) < w / w.max())
+    np.testing.assert_array_equal(kept, expected)
+    # the default saturates again: a different draw for the same column
+    again = ImportanceSelector(column="mean_saturated_rr_1").select(pool, np.random.default_rng(3))
+    assert not np.array_equal(kept, again)
+    # `scale` has no effect without saturation
+    other_scale = ImportanceSelector(column="mean_saturated_rr_1", saturate=False, scale=7.0)
+    np.testing.assert_array_equal(other_scale.select(pool, np.random.default_rng(3)), kept)

@@ -19,6 +19,7 @@ import torch
 import xarray as xr
 
 from mlcast.data.normalization import ReflectivityScaling
+from mlcast.data.source_data.sampling import ImportanceSelector
 from mlcast.data.source_data.sampling.commands._rain_rate_columns import RainRateColumns
 from mlcast.data.source_data.sampling.commands.build_sampling_index import (
     _process_chunk,
@@ -385,3 +386,23 @@ def test_saturated_mean_separates_shower_from_widespread_light_rain() -> None:
     assert out["mean_saturated_rr_1"][0] == pytest.approx(0.1, abs=0.002)
     assert out["mean_saturated_rr_1"][1] == pytest.approx(1 - np.exp(-out["mean"][1]), rel=1e-5)
     assert out["mean_saturated_rr_1"][0] < out["mean_saturated_rr_1"][1]
+
+
+def test_importance_selector_reproduces_irene_weights(fp_dbz_zarr: Path, tmp_path: Path) -> None:
+    """On an index of the synthetic dBZ Zarr, ImportanceSelector(column="mean_saturated_rr_1",
+    saturate=False, q_min=1e-4, mean_weight=0.1) keeps windows with probabilities proportional to
+    IRENE's acceptance probability min(1, q_min + m * nanmean(1 - exp(-RR / 1 mm/h)))."""
+    out = tmp_path / "index.parquet"
+    assert _build(fp_dbz_zarr, out, "--device", "cpu", "--max-nan", "100") == 0
+    index = pq.read_table(out).to_pandas()
+    rain_rate = ReflectivityScaling().reflectivity_to_rainfall_rate(_synthetic_dbz())
+    irene = np.minimum(1.0, 1e-4 + 0.1 * _expected_saturated_mean(rain_rate, index, 1.0))
+
+    selector = ImportanceSelector(column="mean_saturated_rr_1", saturate=False, q_min=1e-4, mean_weight=0.1)
+    draws = np.random.default_rng(0).random(len(index))
+    kept = selector.select(index, np.random.default_rng(0))
+    # The selector's keep probability is IRENE's divided by its largest value (none is capped here).
+    assert irene.max() < 0.11
+    probs = irene / irene.max()
+    np.testing.assert_array_equal(kept, np.flatnonzero(draws < probs))
+    assert 0 < len(kept) < len(index) and probs.min() < 0.5

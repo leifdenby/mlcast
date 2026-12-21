@@ -83,6 +83,18 @@ class ImportanceSelector(CandidateSelector):
     preferentially and common ones thinned out, without duplication. Needs the
     chosen ``column`` (a legacy CSV index has none).
 
+    With ``saturate=False`` the column is used as it is, ``w = q_min +
+    mean_weight * s``, for a statistic that is already saturated per pixel.
+    ``ImportanceSelector(column="mean_saturated_rr_1", saturate=False,
+    q_min=1e-4, mean_weight=0.1)`` gives the weights of IRENE's released
+    sampler, ``q_min + m * nanmean(1 - exp(-RR / 1 mm/h))`` (the
+    ``mean_saturated_rr_1`` column of ``build-sampling-index``), while the
+    default saturates the cube's mean rain rate instead, as IRENE's paper
+    describes it. IRENE keeps a cube with probability ``min(1, w)``; this
+    selector divides by the largest weight instead, which with these settings
+    is at most ``q_min + mean_weight`` (about 0.1), so it keeps about 10x more
+    windows than IRENE's sampler, with the same relative mix.
+
     Parameters
     ----------
     column : str
@@ -96,9 +108,20 @@ class ImportanceSelector(CandidateSelector):
     mean_weight : float
         Weight given to the statistic; relative to ``q_min`` it sets how hard
         low-statistic windows are thinned versus high ones.
+    saturate : bool
+        If ``True`` (default), weight on ``1 - exp(-s / scale)``; if ``False``,
+        on the column as it is (``scale`` is then unused), e.g. a column that is
+        saturated per pixel such as ``mean_saturated_rr_1``.
     """
 
-    def __init__(self, column: str = "mean", q_min: float = 1e-4, scale: float = 1.0, mean_weight: float = 0.1) -> None:
+    def __init__(
+        self,
+        column: str = "mean",
+        q_min: float = 1e-4,
+        scale: float = 1.0,
+        mean_weight: float = 0.1,
+        saturate: bool = True,
+    ) -> None:
         if scale <= 0:
             raise ValueError(f"scale must be positive, got {scale}")
         if q_min < 0 or mean_weight < 0:
@@ -107,6 +130,7 @@ class ImportanceSelector(CandidateSelector):
         self.q_min = q_min
         self.scale = scale
         self.mean_weight = mean_weight
+        self.saturate = saturate
 
     def check_index(self, params: SamplingParameters | None) -> None:
         """Warn if the weighted column averages reflectivity in dBZ.
@@ -135,9 +159,10 @@ class ImportanceSelector(CandidateSelector):
                 f"index (columns: {list(candidates.columns)}); a legacy CSV index carries only "
                 f"(t, x, y), so use it without a selector (selector=None)."
             )
-        # floor weight + a saturating response to the statistic; NaNs floored to q_min
+        # floor weight + a (saturating) response to the statistic; NaNs floored to q_min
         stat = np.nan_to_num(candidates[self.column].to_numpy(dtype=float), nan=0.0)
-        weights = self.q_min + self.mean_weight * (1.0 - np.exp(-stat / self.scale))
+        response = 1.0 - np.exp(-stat / self.scale) if self.saturate else stat
+        weights = self.q_min + self.mean_weight * response
         w_max = weights.max(initial=0.0)
         probs = weights / w_max if w_max > 0 else np.zeros_like(weights)
         return np.flatnonzero(rng.random(len(candidates)) < probs)
