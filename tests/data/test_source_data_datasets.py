@@ -132,6 +132,57 @@ def test_indexed_dataset_passes_index_metadata_to_selector(fp_test_dataset: Path
     check_index.assert_called_once_with(read_sampling_parameters(mock_parquet))
 
 
+def test_indexed_dataset_loads_the_selector_column(fp_test_dataset: Path, tmp_path: Path) -> None:
+    """A selector weighting on another column than `mean` (here IRENE's `mean_saturated_rr_1`,
+    unsaturated) gets that column from the index: only the window where it is non-zero is kept."""
+    meta = SamplingParameters(
+        zarr_path="dummy.zarr",
+        data_var="RR",
+        time_var="time",
+        start_date="2016-01-01",
+        end_date="2016-12-31",
+        time_step_minutes=5,
+        time_depth=2,
+        width=16,
+        height=16,
+        step_t=1,
+        step_x=1,
+        step_y=1,
+        max_nan=0,
+        wet_threshold=0.1,
+        data_kind="rainrate",
+        units="mm/h",
+        saturated_rr_scale=1.0,
+    )
+    table = pa.table(
+        {
+            "t": pa.array([0, 5, 10], pa.int32()),
+            "x": pa.array([10, 20, 30], pa.int32()),
+            "y": pa.array([10, 20, 30], pa.int32()),
+            "nan_count": pa.array([0, 0, 0], pa.int32()),
+            "sum": pa.array([5.0, 5.0, 5.0], pa.float32()),
+            "mean": pa.array([5.0, 5.0, 5.0], pa.float32()),
+            "frac_wet": pa.array([0.5, 0.5, 0.5], pa.float32()),
+            "mean_saturated_rr_1": pa.array([0.0, 0.0, 0.6], pa.float32()),
+        },
+        schema=build_schema(meta),
+    )
+    path = tmp_path / "irene.parquet"
+    pq.write_table(table, path)
+    ds = SourceDataIndexedDataset(
+        zarr_path=str(fp_test_dataset),
+        index_path=str(path),
+        standard_names=["rainfall_flux"],
+        input_steps=2,
+        forecast_steps=1,
+        width=16,
+        height=16,
+        selector=ImportanceSelector(column="mean_saturated_rr_1", saturate=False, q_min=0.0, mean_weight=0.1),
+    )
+    assert ds.candidates["t"].tolist() == [10]
+    assert "mean_saturated_rr_1" in ds.candidates.columns
+
+
 def test_indexed_importance_selector_requires_mean_column(fp_test_dataset: Path, mock_csv: str) -> None:
     """ImportanceSelector rejects a CSV index that has no mean column."""
     with pytest.raises(ValueError, match="mean"):

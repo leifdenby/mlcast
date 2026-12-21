@@ -7,6 +7,7 @@ random-sampling dataset.
 import time
 import warnings
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -24,21 +25,22 @@ from mlcast.data.normalization import NORMALIZATION_REGISTRY
 from mlcast.data.source_data.sampling import CandidateSelector, SamplingParameters, read_sampling_parameters
 
 
-def _load_sampling_index(path: str) -> pd.DataFrame:
+def _load_sampling_index(path: str, columns: Sequence[str] = ()) -> pd.DataFrame:
     """Load a precomputed sampling index as a DataFrame.
 
     Accepts a sampling index (``mlcast build-sampling-index`` output) or a legacy
     ``.csv``. Returns at least the ``t, x, y`` crop-corner columns, plus the
-    per-datacube ``mean`` column when the file carries it (parquet only) — the
-    latter feeds importance sampling. Only the needed columns are read.
+    per-datacube ``mean`` column and any of the statistic `columns` (e.g. a
+    selector's, such as ``mean_saturated_rr_1``) that the file carries (parquet
+    only); these feed importance sampling. Only the needed columns are read.
     """
     suffix = Path(path).suffix.lower()
     if suffix == ".csv":
         return pd.read_csv(path)
     if suffix in (".parquet", ".pq"):
         available = set(pq.read_schema(path).names)
-        columns = [c for c in ("t", "x", "y", "mean") if c in available]
-        return pq.read_table(path, columns=columns).to_pandas()
+        wanted = dict.fromkeys(("t", "x", "y", "mean", *columns))  # ordered, without duplicates
+        return pq.read_table(path, columns=[c for c in wanted if c in available]).to_pandas()
     raise ValueError(f"Unsupported sampling index format {suffix!r} for {path!r}; expected .parquet or .csv")
 
 
@@ -442,7 +444,8 @@ class SourceDataIndexedDataset(SourceDataDatasetBase):
             storage_options=storage_options,
         )
 
-        self.candidates = _load_sampling_index(index_path).sort_values("t")
+        selector_columns = selector.columns if selector is not None else ()
+        self.candidates = _load_sampling_index(index_path, selector_columns).sort_values("t")
         if self._time_index_slice is not None:
             t_start = self._time_index_slice.start
             t_stop = self._time_index_slice.stop

@@ -77,6 +77,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ImportanceSelector(column="mean_saturated_rr_1", saturate=False, q_min=1e-4, mean_weight=0.1)` gives the
   weights of IRENE's released sampler; it keeps about 10x more windows than IRENE's, because it divides by the
   largest weight where IRENE caps at 1. @leifdenby
+- (DMI only, pending upstream) `SourceDataIndexedDataset` loads the selector's column from the sampling index
+  (`CandidateSelector.columns`), not only `mean`, so an `ImportanceSelector` on another column (e.g.
+  `mean_saturated_rr_1`) works in training. @leifdenby
 
 ### Changed
 

@@ -29,6 +29,11 @@ class CandidateSelector(ABC):
     def select(self, candidates: pd.DataFrame, rng: np.random.Generator) -> np.ndarray:
         """Return the positions of the kept rows (each selected at most once)."""
 
+    @property
+    def columns(self) -> tuple[str, ...]:
+        """Sampling-index statistic columns :meth:`select` reads (besides ``t, x, y``)."""
+        return ()
+
     def check_index(self, params: SamplingParameters | None) -> None:
         """Check that this selector suits an index with these sampling parameters.
 
@@ -131,6 +136,11 @@ class ImportanceSelector(CandidateSelector):
         self.scale = scale
         self.mean_weight = mean_weight
         self.saturate = saturate
+
+    @property
+    def columns(self) -> tuple[str, ...]:
+        """The weighted column, which the dataset loads from the index."""
+        return (self.column,)
 
     def check_index(self, params: SamplingParameters | None) -> None:
         """Warn if the weighted column averages reflectivity in dBZ.
