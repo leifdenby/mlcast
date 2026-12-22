@@ -10,7 +10,12 @@ on:
 jobs:
   linting:
     name: "pre-commit hooks"
-    runs-on: ubuntu-latest
+    # Pinned (not ubuntu-latest): the `config-diagram` hook compares SVG bytes,
+    # and docs/config_diagram.svg was rendered with Ubuntu 24.04's graphviz
+    # (2.42.2, reports itself as 2.43.0). ubuntu-latest moved to ubuntu-26.04 in
+    # 2026-12, whose graphviz 14.1.2 lays the graph out differently. Stop-gap
+    # until the check compares the DOT source instead of the rendered SVG.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 

@@ -1,5 +1,7 @@
 from pathlib import Path
+from typing import Any
 
+import fiddle as fdl
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -8,6 +10,7 @@ import pytest
 import torch
 import xarray as xr
 
+from mlcast.config import training_experiment
 from mlcast.data.source_data.sampling import ImportanceSelector, UniformSelector
 from mlcast.data.source_data.sampling.sampling_index_spec import SamplingParameters, build_schema
 from mlcast.data.source_data_datasets import (
@@ -293,3 +296,132 @@ def test_random_sampling_dataset_forecast_steps_guard(fp_test_dataset: Path) -> 
             input_steps=0,
             forecast_steps=5,
         )
+
+
+class _RecordDraws:
+    """Stand-in for the dataset's rng that records each window-offset draw."""
+
+    def __init__(self) -> None:
+        self.drawn: list[tuple[int, int]] = []
+        self._rng = np.random.default_rng(0)
+
+    def __getattr__(self, name: str) -> Any:
+        # other draws (e.g. augmentation on the train split) go to a real generator
+        return getattr(self._rng, name)
+
+    def integers(self, low: int, high: int) -> int:
+        self.drawn.append((int(low), int(high)))
+        return int(low) + 1
+
+
+class _NoDraws:
+    """Stand-in for the dataset's rng that fails on any window-offset draw."""
+
+    def integers(self, *args: object, **kwargs: object) -> None:
+        raise AssertionError("no window offset should be drawn here")
+
+
+def _short_sample_kwargs(fp_test_dataset: Path, mock_csv: str) -> dict[str, Any]:
+    """A 3-step sample (2 input + 1 forecast) at the three indexed corners of ``mock_csv``."""
+    return dict(
+        zarr_path=str(fp_test_dataset),
+        index_path=mock_csv,
+        standard_names=["rainfall_flux"],
+        input_steps=2,
+        forecast_steps=1,
+        width=16,
+        height=16,
+    )
+
+
+def test_indexed_dataset_window_start_defaults_to_a_random_offset(fp_test_dataset: Path, mock_csv: str) -> None:
+    """Without `window_start`, a sample shorter than `time_depth` starts at a random offset
+    in its window, drawn on every access, as before the option existed."""
+    ds = SourceDataIndexedDataset(**_short_sample_kwargs(fp_test_dataset, mock_csv), time_depth=8)
+    assert ds.window_start == "random"
+    ds.rng = _RecordDraws()
+    ds[0]
+    ds[0]
+    assert ds.rng.drawn == [(0, 0 + 8 - 3 + 1)] * 2
+
+
+def test_indexed_dataset_window_start_first_starts_at_window_start(fp_test_dataset: Path, mock_csv: str) -> None:
+    """With `window_start="first"`, a sample shorter than `time_depth` starts at the
+    indexed `t` on every access, without drawing from the dataset's rng."""
+    kwargs = _short_sample_kwargs(fp_test_dataset, mock_csv)
+    fixed = SourceDataIndexedDataset(**kwargs, time_depth=8, window_start="first")
+    exact = SourceDataIndexedDataset(**kwargs, time_depth=3)  # steps == time_depth: starts at `t`
+    fixed.rng = _NoDraws()
+    for i in range(len(fixed)):
+        for key in ("input", "target"):
+            assert torch.equal(fixed[i][key], exact[i][key])
+
+
+@pytest.mark.parametrize("window_start", ["random", "first"])
+def test_indexed_dataset_window_start_no_offset_when_sample_fills_window(
+    fp_test_dataset: Path, mock_csv: str, window_start: str
+) -> None:
+    """A sample exactly `time_depth` long starts at its window's first step whatever the value."""
+    ds = SourceDataIndexedDataset(
+        **_short_sample_kwargs(fp_test_dataset, mock_csv), time_depth=3, window_start=window_start
+    )
+    ds.rng = _NoDraws()
+    ds[0]
+
+
+def test_indexed_dataset_sample_longer_than_window_still_only_warns(
+    fp_test_dataset: Path, mock_csv: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A sample longer than `time_depth` prints the same warning as before and doesn't raise."""
+    SourceDataIndexedDataset(**_short_sample_kwargs(fp_test_dataset, mock_csv), time_depth=2)
+    assert "Warning: requested steps (3) > sampled time window (2)" in capsys.readouterr().out
+
+
+def test_indexed_dataset_rejects_unknown_window_start(mock_csv: str) -> None:
+    with pytest.raises(ValueError, match="window_start must be one of"):
+        SourceDataIndexedDataset(
+            zarr_path="does-not-exist.zarr",
+            index_path=mock_csv,
+            standard_names=["rainfall_flux"],
+            input_steps=2,
+            forecast_steps=1,
+            time_depth=8,
+            window_start="last",
+        )
+
+
+def test_config_without_window_start_builds_datasets_as_before(fp_test_dataset: Path, tmp_path: Path) -> None:
+    """The default experiment config doesn't set `window_start`: its data module passes
+    nothing to the factory, and every split's samples start at a random offset in their
+    window, drawn on every access, as before the option existed."""
+    index_path = tmp_path / "index.csv"
+    pd.DataFrame({"t": np.arange(0, 89, 4), "x": 600, "y": 600}).to_csv(index_path, index=False)
+
+    cfg = training_experiment.as_buildable()
+    assert "window_start" not in cfg.data.__arguments__
+    factory = cfg.data.dataset_factory
+    factory.zarr_path = str(fp_test_dataset.absolute())
+    factory.index_path = str(index_path)
+    factory.standard_names = ["rainfall_flux"]
+    factory.input_steps, factory.forecast_steps, factory.time_depth = 2, 2, 8
+    factory.width = factory.height = 16
+    cfg.data.splits = {
+        "time": {
+            "train": ("2010-01-01T00:00", "2010-01-01T11:59"),
+            "val": ("2010-01-01T12:00", "2010-01-01T17:59"),
+            "test": ("2010-01-01T18:00", "2010-01-02T00:45"),
+        }
+    }
+    # the base selectors need index statistics that this csv index doesn't have
+    cfg.data.train_selector = None
+    cfg.data.eval_selector = None
+
+    dm = fdl.build(cfg.data)
+    dm.setup()
+    for ds in (dm.train_dataset, dm.val_dataset, dm.test_dataset):
+        assert len(ds) > 0
+        assert ds.window_start == "random"
+        ds.rng = _RecordDraws()
+        ds[0]
+        t0 = int(ds.candidates["t"].iloc[0])
+        assert ds.rng.drawn == [(t0, t0 + 8 - 4 + 1)]

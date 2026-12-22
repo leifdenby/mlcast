@@ -1,9 +1,11 @@
 from types import SimpleNamespace
 
+import fiddle as fdl
 import pytest
 from loguru import logger
 
 from mlcast.config import training_experiment, validate_config
+from mlcast.data.source_data.sampling import StridedSelector
 from mlcast.data.source_data_datasets import SourceDataIndexedDataset
 
 
@@ -81,3 +83,37 @@ def test_dataset_forecast_steps_guard() -> None:
             input_steps=0,
             forecast_steps=5,
         )
+
+
+@pytest.mark.parametrize("split", ["val", "test"])
+@pytest.mark.parametrize(
+    "limit_batches, batch_size, ok",
+    [
+        (None, 16, True),  # unset: whole set
+        (1.0, 16, True),
+        (100, 24, True),  # 2400 >= 2000 windows: all scored
+        (125, 16, True),  # exactly 2000
+        (100, 16, False),  # 1600 < 2000: only Jan-Oct would be scored
+        (0.5, 16, False),
+    ],
+)
+def test_contract_5_strided_eval_set_is_not_truncated(
+    split: str, limit_batches: int | float | None, batch_size: int, ok: bool
+) -> None:
+    cfg = training_experiment.as_buildable()
+    cfg.data.eval_selector = fdl.Config(StridedSelector, n_windows=2000)
+    cfg.data.batch_size = batch_size
+    if limit_batches is not None:
+        setattr(cfg.trainer, f"limit_{split}_batches", limit_batches)
+    if ok:
+        validate_config(cfg)
+    else:
+        with pytest.raises(ValueError, match=f"Contract 5 violated: trainer.limit_{split}_batches"):
+            validate_config(cfg)
+
+
+def test_contract_5_ignores_eval_sets_that_are_not_strided() -> None:
+    cfg = training_experiment.as_buildable()
+    cfg.trainer.limit_val_batches = 100
+    cfg.trainer.limit_test_batches = 100
+    validate_config(cfg)
