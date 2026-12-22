@@ -102,6 +102,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `build-sampling-index --device cuda` could stall for many minutes on a host whose free memory is fragmented
+  (superjuice: RAM mostly page cache after reading the Zarr over NFS). numpy advises huge pages for large arrays,
+  and zarr 3 first-touches each 1.3 GB chunk array on its single `zarr_io` thread, which then spent about 0.2 s of
+  kernel time per 2 MB page in failed direct compaction while all readers waited. The GPU path now allocates without
+  huge-page advice during the scan (`_numpy_hugepages_disabled`); the CPU path is unchanged. @leifdenby
 - (DMI only) `dmi_500m_10min_convgru_experiment`: the logged `val_loss` scored only the first
   `limit_val_batches` batches of the time-sorted val set (1.5–2.5 h of 1 January 2024) with random window offsets
   and ensemble noise, so it couldn't compare runs or checkpoints, and `trainer.test()` ran 15 h on the whole 2025
