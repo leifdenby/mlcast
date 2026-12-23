@@ -2564,8 +2564,8 @@ mlflow = []
 
 [[package]]
 name = "mlcast-verification-tools"
-version = "0.1.dev9+g42931c9a4"
-source = { git = "https://github.com/leifdenby/mlcast-verification-tools#42931c9a4b4ba73cfed586b34d19bd5d293ccc93" }
+version = "0.1.dev16+g681add228"
+source = { git = "https://github.com/leifdenby/mlcast-verification-tools#681add228ca2d9fa1f6faa23468f656e560cde50" }
 dependencies = [
     { name = "matplotlib" },
     { name = "netcdf4" },

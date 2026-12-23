@@ -208,6 +208,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Register `equivalent_reflectivity_factor` (radar reflectivity in dBZ) in the normalization registries, so
   training on it no longer fails with a `KeyError`, and drop the non-CF `radar_reflectivity` name from the
   sampler. [#24](https://github.com/mlcast-community/mlcast/pull/24) @leifdenby
+- (DMI only) `uv.lock` pins `mlcast-verification-tools` at 681add2 (was 42931c9), the version with `--crops`,
+  bf16 and the persistence baseline that `examples/scripts/verify_mmh.py` uses; mlcast itself doesn't import it.
+  @leifdenby
 
 ## v0.1.0 - 2026-06-01
 
