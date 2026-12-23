@@ -114,18 +114,17 @@ class ImportanceSelector(CandidateSelector):
         The weight assumes a statistic that is 0 for no rain (mm/h). A ``mean``
         or ``sum`` in dBZ is negative for dry and light-rain windows (no echo is
         often stored far below 0, e.g. -32 dBZ at DMI), so those windows get
-        weights at or below ``q_min`` and are almost never kept. An index
-        without a ``stat_units`` entry (schema v1) counts as dBZ.
+        weights at or below ``q_min`` and are almost never kept. A reflectivity
+        index without a ``stat_units`` entry (schema v1) counts as dBZ.
         """
         if params is None or not params.has_reflectivity_stats or self.column not in ("mean", "sum"):
             return
         logger.warning(
             f"ImportanceSelector weights on {self.column!r}, but this index holds reflectivity "
-            f"statistics in {params.stat_units_label} (stat_units={params.stat_units!r}, schema "
-            f"v{params.schema_version}). The weight assumes 0 means no rain, so windows with a "
-            f"negative {self.column!r} (dry and light rain) are kept with probability about "
-            f"q_min / w.max. Rebuild the index with `mlcast build-sampling-index` "
-            f"(statistics in mm/h by default for reflectivity)."
+            f"statistics in {params.stat_units} (schema v{params.schema_version}). The weight "
+            f"assumes 0 means no rain, so windows with a negative {self.column!r} (dry and "
+            f"light rain) are kept with probability about q_min / w.max. Rebuild the index "
+            f"with `mlcast build-sampling-index` (statistics in mm/h by default)."
         )
 
     def select(self, candidates: pd.DataFrame, rng: np.random.Generator) -> np.ndarray:

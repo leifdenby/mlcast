@@ -2,11 +2,11 @@
 
 Scans a Zarr dataset for valid datacube candidates and computes, for each
 one, `nan_count`, `sum`, `mean`, and `frac_wet`, each in O(1) per window
-amortized via a prefix-sum (cumsum) trick. For reflectivity data the
-statistics are by default taken in rain rate (mm/h): each chunk is converted
+amortized via a prefix-sum (cumsum) trick. The statistics are by default
+taken in rain rate (mm/h): reflectivity data is converted chunk by chunk
 with `ReflectivityScaling` (Marshall-Palmer, <= dbz_floor -> 0 mm/h) first,
-so no rain is 0 and `mean` rises with rain from zero; `--stat-units native`
-keeps them in dBZ. The survivors (those passing
+so no rain is 0 and `mean` rises with rain from zero; `--stat-units dBZ`
+keeps its statistics in dBZ. The survivors (those passing
 the `max_nan`, stride, and time-continuity filters) are written to a
 sampling index (a parquet file) whose contract is defined in
 `sampling_index_spec`. Downstream, `SourceDataIndexedDataset` reads the index
@@ -60,7 +60,7 @@ from mlcast.data.normalization import ReflectivityScaling
 
 from ..console import console
 from ..sampling_index_spec import SAMPLING_INDEX_COLUMNS, SamplingParameters, build_schema
-from ..units import default_stat_units, default_wet_threshold, detect_data_kind
+from ..units import default_wet_threshold, detect_data_kind, is_mm_per_hour
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -106,24 +106,23 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=None,
         help="Wet-pixel threshold in the units of the statistics (see --stat-units). "
-        "If omitted: 0.1 mm/h for rain rate (including reflectivity converted to mm/h), "
-        "7 dBZ for reflectivity with --stat-units native.",
+        "If omitted: 0.1 for mm/h, 7 for dBZ.",
     )
     parser.add_argument(
         "--stat-units",
-        choices=["mm/h", "native"],
-        default=None,
-        help="Units of the sum/mean/frac_wet statistics. 'mm/h' converts reflectivity to rain rate "
-        "(Marshall-Palmer, a=200, b=1.6, <= 0 dBZ -> 0 mm/h) before the statistics, so no rain is 0; "
-        "'native' keeps the data's own units (dBZ). If omitted: 'mm/h' for reflectivity, "
-        "'native' for rain-rate data.",
+        choices=["mm/h", "dBZ"],
+        default="mm/h",
+        help="Units of the sum/mean/frac_wet statistics. 'mm/h' (default) takes rain-rate data as is and "
+        "converts reflectivity to rain rate (Marshall-Palmer, a=200, b=1.6, <= 0 dBZ -> 0 mm/h) first, "
+        "so no rain is 0. 'dBZ' keeps reflectivity as is and is an error for rain-rate data.",
     )
     parser.add_argument(
         "--data-kind",
         choices=["rainrate", "reflectivity"],
         default=None,
         help="Override the data-kind auto-detection from zarr attrs. "
-        "Needed only if the variable has non-standard attributes.",
+        "Needed only if the variable has non-standard attributes. 'rainrate' also asserts that "
+        "the data is in mm/h, whatever its units attribute says.",
     )
     parser.add_argument(
         "--time-step-minutes",
@@ -551,24 +550,28 @@ def run(args: argparse.Namespace) -> int:
             f"(standard_name={var_attrs.get('standard_name')!r}, "
             f"units={var_attrs.get('units')!r})"
         )
+        # `standard_name` alone says nothing about units: CF's canonical rainfall_flux is kg m-2 s-1.
+        if data_kind == "rainrate" and not is_mm_per_hour(var_attrs.get("units")):
+            logger.error(
+                f"Rain-rate data must be in mm/h, got units={var_attrs.get('units')!r}. "
+                "If the data is in mm/h anyway, pass --data-kind rainrate."
+            )
+            return 1
 
-    stat_units = args.stat_units if args.stat_units is not None else default_stat_units(data_kind)
-    if stat_units == "mm/h" and data_kind != "reflectivity":
-        logger.error("--stat-units mm/h converts reflectivity; this data is already rain rate, use 'native'.")
+    stat_units = args.stat_units
+    if stat_units == "dBZ" and data_kind != "reflectivity":
+        logger.error("--stat-units dBZ is only for reflectivity data; this data is rain rate, use 'mm/h'.")
         return 1
-    # Reflectivity -> rain rate conversion applied to every chunk (None: keep native units).
-    scaling = ReflectivityScaling() if stat_units == "mm/h" else None
+    # Reflectivity -> rain rate conversion applied to every chunk (None: data already in `stat_units`).
+    scaling = ReflectivityScaling() if data_kind == "reflectivity" and stat_units == "mm/h" else None
     if scaling is not None:
         logger.info(
             f"Statistics in mm/h: Marshall-Palmer Z = {scaling.a:g} R^{scaling.b:g}, "
             f"<= {scaling.dbz_floor:g} dBZ -> 0 mm/h"
         )
 
-    wet_threshold = (
-        args.wet_threshold if args.wet_threshold is not None else default_wet_threshold(data_kind, stat_units)
-    )
-    units_str = "mm/h" if scaling is not None else var_attrs.get("units", "?")
-    logger.info(f"Wet-pixel threshold: {wet_threshold} {units_str}")
+    wet_threshold = args.wet_threshold if args.wet_threshold is not None else default_wet_threshold(stat_units)
+    logger.info(f"Wet-pixel threshold: {wet_threshold} {stat_units}")
 
     start_date = pd.to_datetime(args.start_date) if args.start_date else time_array_full[0]
     end_date = pd.to_datetime(args.end_date) if args.end_date else time_array_full[-1]
@@ -707,8 +710,8 @@ def run(args: argparse.Namespace) -> int:
     cfg.add_row("Time step", f"🕒  {args.time_step_minutes} min")
     cfg.add_row("Datacube", f"🧊  {Dt} × {w} × {h}   stride {step_T} × {step_X} × {step_Y}")
     cfg.add_row("Valid starts", f"✅  {len(valid_starts_gap):,} gap-free")
-    cfg.add_row("Filters", f"🔍  max_nan={max_nan:,}   wet > {wet_threshold:g} {units_str}")
-    cfg.add_row("Data kind", f"💧  {data_kind}   statistics in {units_str}")
+    cfg.add_row("Filters", f"🔍  max_nan={max_nan:,}   wet > {wet_threshold:g} {stat_units}")
+    cfg.add_row("Data kind", f"💧  {data_kind}   statistics in {stat_units}")
     cfg.add_row("Device", f"⚡  {device_label}")
     if device == "cuda":
         cfg.add_row("Readers", f"🧵  {n_workers} threads")

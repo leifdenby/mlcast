@@ -109,14 +109,15 @@ def test_metadata_missing_required_key():
         SamplingParameters.model_validate(params)
 
 
-def test_metadata_without_stat_units_counts_as_native() -> None:
-    """A schema-v1 reflectivity index (no `stat_units`) holds dBZ statistics."""
-    meta = SamplingParameters.model_validate(
-        _good_params(data_kind="reflectivity", units="dBZ", wet_threshold=7.0, schema_version=1)
-    )
-    assert meta.stat_units == "native"
-    assert meta.has_reflectivity_stats
-    assert meta.stat_units_label == "dBZ"
+@pytest.mark.parametrize(
+    "data_kind,units,expected",
+    [("reflectivity", "dBZ", "dBZ"), ("rainrate", "kg m-2 h-1", "mm/h")],
+)
+def test_metadata_without_stat_units_uses_the_datas_own(data_kind: str, units: str, expected: str) -> None:
+    """A schema-v1 index (no `stat_units`) holds statistics in the data's own units."""
+    meta = SamplingParameters.model_validate(_good_params(data_kind=data_kind, units=units, schema_version=1))
+    assert meta.stat_units == expected
+    assert meta.has_reflectivity_stats == (expected == "dBZ")
 
 
 def test_metadata_rain_rate_stats_roundtrip_with_zr_constants() -> None:
@@ -124,7 +125,7 @@ def test_metadata_rain_rate_stats_roundtrip_with_zr_constants() -> None:
         _good_params(data_kind="reflectivity", units="dBZ", stat_units="mm/h", zr_a=200.0, zr_b=1.6, zr_dbz_floor=0.0)
     )
     assert not meta.has_reflectivity_stats
-    assert meta.stat_units_label == "mm/h"
+    assert meta.stat_units == "mm/h"
     assert SamplingParameters.model_validate(meta.model_dump(mode="json")) == meta
 
 
@@ -136,7 +137,8 @@ def test_metadata_rain_rate_stats_roundtrip_with_zr_constants() -> None:
         {"data_kind": "reflectivity", "stat_units": "mm/h", "zr_a": 200.0, "zr_b": 1.6},
         # rain-rate data is never converted
         {"data_kind": "rainrate", "stat_units": "mm/h", "zr_a": 200.0, "zr_b": 1.6, "zr_dbz_floor": 0.0},
-        {"stat_units": "dBZ"},
+        {"data_kind": "rainrate", "stat_units": "dBZ"},
+        {"stat_units": "native"},
         {"data_kind": "reflectivity", "stat_units": "mm/h", "zr_a": -1.0, "zr_b": 1.6, "zr_dbz_floor": 0.0},
     ],
 )

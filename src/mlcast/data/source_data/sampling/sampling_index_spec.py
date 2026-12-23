@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import pyarrow as pa
@@ -33,7 +33,8 @@ from pydantic import (
 )
 
 # v2 added `stat_units` and the Z-R constants (`zr_a`, `zr_b`, `zr_dbz_floor`);
-# a v1 index has none of them and its statistics are in the data's native units.
+# a v1 index has none of them and its statistics are in the data's own units
+# (dBZ for reflectivity, mm/h for rain rate).
 SCHEMA_VERSION = 2
 # On-disk key of the sampling parameters in the parquet schema metadata. The
 # value predates the "sampling index" naming and is kept so that indexes built
@@ -82,14 +83,14 @@ class SamplingParameters(BaseModel):
     step_y: PositiveInt
     max_nan: NonNegativeInt
     wet_threshold: NonNegativeFloat
-    data_kind: Literal["rainrate", "reflectivity"]  # mirrors units.DEFAULT_WET_THRESHOLD
+    data_kind: Literal["rainrate", "reflectivity"]
     units: str | None = None
-    # Units of the `sum`, `mean` and `frac_wet` statistics (and so of
-    # `wet_threshold`): "native" = the data variable's own units (dBZ for
-    # reflectivity), "mm/h" = reflectivity converted to rain rate with the
-    # Marshall-Palmer constants below before the statistics were taken. An index
-    # written before schema v2 carries no such key and counts as "native".
-    stat_units: Literal["native", "mm/h"] = "native"
+    # Units the `sum`, `mean` and `frac_wet` statistics were taken in (and so of
+    # `wet_threshold`). For reflectivity data, "mm/h" means it was converted to
+    # rain rate with the Marshall-Palmer constants below first. If the key is
+    # absent (an index written before schema v2), `_fill_stat_units` sets it to
+    # the data's own units, so the default here is never used as is.
+    stat_units: Literal["mm/h", "dBZ"] = "mm/h"
     zr_a: PositiveFloat | None = None
     zr_b: PositiveFloat | None = None
     zr_dbz_floor: float | None = None
@@ -101,16 +102,17 @@ class SamplingParameters(BaseModel):
         return self.time_depth * self.width * self.height
 
     @property
-    def stat_units_label(self) -> str:
-        """Human-readable units of the statistics, e.g. ``"mm/h"`` or ``"dBZ"``."""
-        if self.stat_units == "mm/h":
-            return "mm/h"
-        return self.units or ("dBZ" if self.data_kind == "reflectivity" else "?")
-
-    @property
     def has_reflectivity_stats(self) -> bool:
         """True if ``sum``/``mean`` average reflectivity (dBZ), where no rain is not 0."""
-        return self.data_kind == "reflectivity" and self.stat_units == "native"
+        return self.stat_units == "dBZ"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fill_stat_units(cls, data: Any) -> Any:
+        """Without `stat_units` (schema v1), the statistics are in the data's own units."""
+        if isinstance(data, dict) and "stat_units" not in data:
+            return {**data, "stat_units": "dBZ" if data.get("data_kind") == "reflectivity" else "mm/h"}
+        return data
 
     @model_validator(mode="after")
     def _check_cross_field(self) -> SamplingParameters:
@@ -121,8 +123,10 @@ class SamplingParameters(BaseModel):
         zr = (self.zr_a, self.zr_b, self.zr_dbz_floor)
         if self.stat_units == "mm/h" and self.data_kind == "reflectivity" and None in zr:
             raise ValueError("stat_units 'mm/h' on reflectivity data needs the Z-R constants zr_a, zr_b, zr_dbz_floor")
-        if self.stat_units == "mm/h" and self.data_kind == "rainrate":
-            raise ValueError("stat_units 'mm/h' is only for reflectivity data; rain-rate data is already 'native'")
+        if self.data_kind == "rainrate" and self.stat_units != "mm/h":
+            raise ValueError(f"rain-rate data has statistics in mm/h, not {self.stat_units!r}")
+        if self.data_kind == "rainrate" and zr != (None, None, None):
+            raise ValueError("the Z-R constants zr_a, zr_b, zr_dbz_floor are only for converted reflectivity data")
         return self
 
 

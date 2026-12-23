@@ -80,10 +80,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - (DMI only, pending upstream) `mlcast build-sampling-index` computes `sum`, `mean` and `frac_wet` in rain
   rate (mm/h) by default for reflectivity data: each chunk is converted with `ReflectivityScaling`
   (Marshall-Palmer a=200, b=1.6, <= 0 dBZ -> 0 mm/h) first, on CPU and GPU, so no rain is 0 and
-  `frac_wet` uses the 0.1 mm/h threshold. `--stat-units native` keeps the old dBZ statistics. The index
-  metadata (schema version 2) records `stat_units` and the Z-R constants; an index without them counts as
-  native (dBZ). `ImportanceSelector` logs a warning when its `mean`/`sum` column holds reflectivity in dBZ,
-  where its weight drops every window below 0 dBZ. @leifdenby
+  `frac_wet` uses the 0.1 mm/h threshold. `--stat-units dBZ` keeps the old dBZ statistics; the default is
+  `mm/h` for all data. The index metadata (schema version 2) records `stat_units` (`mm/h` or `dBZ`) and the Z-R
+  constants; an index without `stat_units` counts as dBZ for reflectivity and mm/h for rain rate.
+  Rain-rate data whose `units` attribute isn't a known spelling of mm/h is now an error, unless
+  `--data-kind rainrate` is passed. `ImportanceSelector` logs a warning when its `mean`/`sum` column holds
+  reflectivity in dBZ, where its weight drops every window below 0 dBZ. @leifdenby
 
 - **Breaking:** `SourceDataPrecomputedSamplingDataset` is renamed `SourceDataIndexedDataset` and its
   `csv_path` argument is renamed `index_path`. It now reads a parquet sampling index; legacy `.csv` indexes are
