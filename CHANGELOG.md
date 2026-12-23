@@ -99,6 +99,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- (DMI only) `examples/scripts/val_diagnostics.py --check checkpoints` and `--check bins` score H1's coverage
+  bins by default (`--bins-by coverage`): windows by their share of wet pixels, the index's `frac_wet` (wet at
+  0.1 mm/h, or 7 dBZ on an index with dBZ statistics), as dry (0), near-dry (below 0.001), scattered (0.001 to
+  below 0.1) and widespread (0.1 or more), for the model and for persistence and always-dry. On an index with
+  the wet fraction per rain-rate threshold at 0.1, 1 and 10 mm/h, scattered and widespread are also split into
+  light, moderate and heavy. Both checks print the windows per bin and warn below `--min-bin-windows` (100).
+  The script stops if the index's wet threshold is another. `--bins-by mean` gives the October bins (thirds of
+  the index `mean`, the dBZ `--bin-edges`); the `all` and `trainlike` scores are unchanged. The `--check bins`
+  CSV has a new `statistic` column (`frac_wet` or `mean`). @leifdenby
 - (DMI only, pending upstream) `mlcast build-sampling-index` clips reflectivity at 60 dBZ
   (`ReflectivityScaling.dbz_ceiling`, as for the model's input) before every statistic, so non-physical echoes
   (95 dBZ is about 32,000 mm/h) no longer make near-dry windows look like heavy rain. The index metadata (schema

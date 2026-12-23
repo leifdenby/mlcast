@@ -28,15 +28,34 @@ Four checks, selected with ``--check``:
   the first is the noise floor of the logged ``val_loss``.
 - ``checkpoints`` (GPU): score each ``--checkpoint`` on the same fixed
   ``--n-windows`` windows strided evenly across the whole val period, overall
-  and per quantile bin of the index ``mean`` (dry to wet windows), and on as
-  many val windows chosen by the train selector (``trainlike``: the
-  rain-weighted mix the model trains on). Persistence and always-dry are
-  scored the same way as reference rows (``--no-references`` to skip them).
-- ``bins`` (GPU): score each ``--checkpoint`` (and the references) per
-  intensity bin of the index ``mean``, ``--bin-edges`` in dBZ, with up to
-  ``--per-bin`` windows in each bin spread across the val period. Writes a
-  CSV (``--out``) with the checkpoint's global step, for loss-against-step
-  curves per bin.
+  (``all``), per bin of those windows (see below), and on as many val windows
+  chosen by the train selector (``trainlike``: the rain-weighted mix the
+  model trains on). Persistence and always-dry are scored the same way as
+  reference rows (``--no-references`` to skip them).
+- ``bins`` (GPU): score each ``--checkpoint`` (and the references) per bin,
+  with up to ``--per-bin`` windows in each bin spread across the val period.
+  Writes a CSV (``--out``) with the checkpoint's global step, for
+  loss-against-step curves per bin.
+
+Bins (``--bins-by``):
+
+- ``coverage`` (default): H1's bins (2026-12-23) by the share of wet pixels,
+  the index's ``frac_wet`` (wet at 0.1 mm/h; 7 dBZ on an index with dBZ
+  statistics, the same on DMI data): ``dry`` (0), ``near-dry`` (above 0 and
+  below 0.001), ``scattered`` (0.001 to below 0.1) and ``widespread`` (0.1 or
+  more). If the index has the wet fraction per rain-rate threshold at 0.1, 1
+  and 10 mm/h (``frac_wet_0p1``, ``frac_wet_1``, ``frac_wet_10``), scattered
+  and widespread are also split by intensity: ``heavy`` if at least 1% of the
+  wet pixels reach 10 mm/h, else ``light`` if under 10% reach 1 mm/h, else
+  ``moderate`` (index-rebuild-checks, 2026-12-21, item 5). The index metadata
+  must give that wet threshold, or the script stops.
+- ``mean``: the October bins on the index ``mean``: ``--bins`` quantile bins
+  of the fixed windows in ``checkpoints`` (thirds by default) and the dBZ
+  ``--bin-edges`` in ``bins``, to reproduce the October numbers.
+
+The ``all`` and ``trainlike`` scores don't depend on ``--bins-by``. Both
+checks print the number of windows per bin and warn about bins with fewer
+than ``--min-bin-windows``, whose score is too noisy to compare runs on.
 
 Run from the repository root on a machine with the DMI data, e.g.::
 
@@ -45,6 +64,9 @@ Run from the repository root on a machine with the DMI data, e.g.::
         --checkpoint 114/<run_id>/checkpoints/every-3h-epoch=0-step=170000.ckpt
     uv run python examples/scripts/val_diagnostics.py --check checkpoints \\
         --checkpoint a.ckpt --checkpoint b.ckpt
+    # the October table (thirds of the index `mean`)
+    uv run python examples/scripts/val_diagnostics.py --check checkpoints \\
+        --bins-by mean --checkpoint a.ckpt
 
 The dataset and model are built from ``dmi_500m_10min_convgru_experiment``
 with the overrides given on the command line, so the val selection is the
@@ -59,11 +81,13 @@ import sys
 import fiddle as fdl
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import pytorch_lightning as pl
 import torch
 from loguru import logger
 from torch.utils.data import DataLoader, Subset
 
+from mlcast.data.source_data.sampling import SamplingParameters, read_sampling_parameters, wet_fraction_column
 from mlcast.data.source_data.sampling.selection import strided_positions
 
 STAT_COLUMNS = ("mean", "frac_wet")
@@ -172,6 +196,268 @@ def quantile_bins(values: np.ndarray, n_bins: int) -> list[np.ndarray]:
     """
     order = np.argsort(values, kind="stable")
     return [np.sort(chunk) for chunk in np.array_split(order, n_bins)]
+
+
+# H1's coverage bins (Leif, 2026-12-23) on `frac_wet`, the share of a window's pixels
+# wet at 0.1 mm/h: (label, lower, upper), a window in a bin if lower <= frac_wet < upper,
+# except "dry", which is exactly 0, and "near-dry", which starts above 0.
+NEAR_DRY_MAX = 1e-3
+SCATTERED_MAX = 0.1
+COVERAGE_BINS = (
+    ("dry", 0.0, 0.0),
+    ("near-dry", 0.0, NEAR_DRY_MAX),
+    ("scattered", NEAR_DRY_MAX, SCATTERED_MAX),
+    ("widespread", SCATTERED_MAX, np.inf),
+)
+# Coverage bins that are split by intensity; near-dry isn't, as a handful of pixels
+# can make it "heavy" (index-rebuild-checks, 2026-12-21, item 5).
+INTENSITY_SPLIT_BINS = ("scattered", "widespread")
+INTENSITY_CLASSES = ("light", "moderate", "heavy")
+# Intensity classes, from the wet fraction per rain-rate threshold (mm/h): "heavy" if at
+# least HEAVY_SHARE of the wet (>= 0.1 mm/h) pixels reach HEAVY_RATE, else "light" if
+# under LIGHT_SHARE of them reach MODERATE_RATE, else "moderate".
+WET_RATE, MODERATE_RATE, HEAVY_RATE = 0.1, 1.0, 10.0
+HEAVY_SHARE, LIGHT_SHARE = 0.01, 0.1
+INTENSITY_COLUMNS = tuple(wet_fraction_column(r) for r in (WET_RATE, MODERATE_RATE, HEAVY_RATE))
+# Wet threshold of `frac_wet` the coverage bins are defined on, per `stat_units` of the
+# index: 0.1 mm/h, or 7 dBZ on an index with dBZ statistics (0.1 mm/h in Marshall-Palmer,
+# so the same on DMI data).
+COVERAGE_WET_THRESHOLD = {"mm/h": 0.1, "dBZ": 7.0}
+# Default minimum number of windows for a stable per-bin score.
+MIN_BIN_WINDOWS = 100
+
+
+def check_coverage_threshold(params: SamplingParameters | None, index_path: str) -> None:
+    """Stop unless the index's ``frac_wet`` is the share of pixels wet at 0.1 mm/h.
+
+    Parameters
+    ----------
+    params : SamplingParameters or None
+        The index's metadata, or ``None`` if it has none.
+    index_path : str
+        Path of the index, for the error message.
+
+    Raises
+    ------
+    ValueError
+        If there is no metadata, or the wet threshold isn't 0.1 mm/h (or 7 dBZ
+        on reflectivity data with dBZ statistics).
+    """
+    if params is None:
+        raise ValueError(
+            f"{index_path}: no sampling-index metadata, so the wet threshold of `frac_wet` is unknown; "
+            "the coverage bins need 0.1 mm/h (or 7 dBZ). Use --bins-by mean for the October bins."
+        )
+    units = params.stat_units
+    expected = COVERAGE_WET_THRESHOLD[units]
+    if units == "dBZ" and params.data_kind != "reflectivity":
+        raise ValueError(f"{index_path}: dBZ statistics on {params.data_kind} data")
+    if not np.isclose(params.wet_threshold, expected):
+        raise ValueError(
+            f"{index_path}: `frac_wet` counts pixels above {params.wet_threshold:g} {units}, but the coverage bins "
+            f"(H1) are defined at {expected:g} {units} (0.1 mm/h). Use an index built with that wet threshold, "
+            "or --bins-by mean for the October bins."
+        )
+
+
+def intensity_columns(params: SamplingParameters, available: set[str]) -> tuple[str, ...]:
+    """Return the wet-fraction columns for the intensity split, or ``()`` if the index lacks any.
+
+    Parameters
+    ----------
+    params : SamplingParameters
+        The index's metadata (``wet_fraction_thresholds``).
+    available : set of str
+        Column names in the index file.
+
+    Returns
+    -------
+    tuple of str
+        ``INTENSITY_COLUMNS`` if all are recorded and present, else empty.
+    """
+    recorded = {wet_fraction_column(thr) for thr in params.wet_fraction_thresholds}
+    missing = [c for c in INTENSITY_COLUMNS if c not in recorded or c not in available]
+    if not missing:
+        return INTENSITY_COLUMNS
+    if recorded:
+        logger.warning(
+            "index has wet fractions {} but not {}: no intensity split, only the four coverage bins",
+            sorted(recorded),
+            missing,
+        )
+    return ()
+
+
+def intensity_class(stats: pd.DataFrame) -> np.ndarray:
+    """Classify windows as light, moderate or heavy from their wet fraction per rain-rate threshold.
+
+    Parameters
+    ----------
+    stats : pandas.DataFrame
+        Columns ``INTENSITY_COLUMNS`` (shares of pixels at or above 0.1, 1 and
+        10 mm/h).
+
+    Returns
+    -------
+    numpy.ndarray of str
+        ``"heavy"`` if at least ``HEAVY_SHARE`` of the wet pixels reach 10
+        mm/h, else ``"light"`` if under ``LIGHT_SHARE`` of them reach 1 mm/h,
+        else ``"moderate"``; ``""`` for windows without wet pixels.
+    """
+    wet, moderate, heavy = (stats[c].to_numpy(dtype=float) for c in INTENSITY_COLUMNS)
+    # the ratios to `wet` as products, so dry windows need no division
+    is_heavy = heavy >= HEAVY_SHARE * wet
+    is_light = ~is_heavy & (moderate < LIGHT_SHARE * wet)
+    out = np.where(is_heavy, "heavy", np.where(is_light, "light", "moderate")).astype(object)
+    out[wet <= 0] = ""
+    return out
+
+
+def coverage_bins(stats: pd.DataFrame) -> dict[str, tuple[float, float, np.ndarray]]:
+    """Split windows into H1's coverage bins, and by intensity where the columns allow.
+
+    Parameters
+    ----------
+    stats : pandas.DataFrame
+        One row per window, with ``frac_wet`` and optionally
+        ``INTENSITY_COLUMNS``.
+
+    Returns
+    -------
+    dict of str to (float, float, numpy.ndarray)
+        ``label -> (lower, upper, positions)`` of ``frac_wet`` per bin, in the
+        order dry, near-dry, scattered, widespread, each split bin followed by
+        its intensity classes (e.g. ``"scattered heavy"``). Bins with no windows
+        are included, with no positions.
+    """
+    frac_wet = stats["frac_wet"].to_numpy(dtype=float)
+    classes = intensity_class(stats) if all(c in stats.columns for c in INTENSITY_COLUMNS) else None
+    bins = {}
+    for label, lo, hi in COVERAGE_BINS:
+        if label == "dry":
+            member = frac_wet == 0
+        else:  # near-dry starts above 0, the others at their lower edge
+            member = ((frac_wet > lo) if lo == 0 else (frac_wet >= lo)) & (frac_wet < hi)
+        bins[label] = (lo, hi, np.flatnonzero(member))
+        if classes is not None and label in INTENSITY_SPLIT_BINS:
+            for cls in INTENSITY_CLASSES:
+                bins[f"{label} {cls}"] = (lo, hi, np.flatnonzero(member & (classes == cls)))
+    return bins
+
+
+def lookup_index_columns(candidates: pd.DataFrame, index: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
+    """Return the index's ``columns`` for each candidate window, matched on ``(t, x, y)``.
+
+    Parameters
+    ----------
+    candidates : pandas.DataFrame
+        Windows (``t``, ``x``, ``y``), on the same time axis as ``index``.
+    index : pandas.DataFrame
+        Sampling-index rows with ``t``, ``x``, ``y`` and ``columns``.
+    columns : list of str
+        Columns to return.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``columns``, one row per candidate, in candidate order.
+
+    Raises
+    ------
+    ValueError
+        If a candidate isn't in ``index``.
+    """
+
+    def key(df: pd.DataFrame) -> np.ndarray:
+        # one int64 per (t, x, y): pixel corners stay far below 2**16 on any composite
+        return (df["t"].to_numpy(np.int64) << 32) | (df["x"].to_numpy(np.int64) << 16) | df["y"].to_numpy(np.int64)
+
+    for df in (candidates, index):
+        if len(df) and (df[["x", "y"]].to_numpy().max() >= 2**16 or df[["x", "y"]].to_numpy().min() < 0):
+            raise ValueError("window corners outside [0, 65536)")
+    index_key = key(index)
+    order = np.argsort(index_key, kind="stable")
+    sorted_key = index_key[order]
+    wanted = key(candidates)
+    pos = np.minimum(np.searchsorted(sorted_key, wanted), max(len(sorted_key) - 1, 0))
+    found = sorted_key[pos] == wanted if len(sorted_key) else np.zeros(len(wanted), bool)
+    if not found.all():
+        raise ValueError(f"{int((~found).sum())} of {len(wanted)} windows are not in the sampling index")
+    return index[columns].iloc[order[pos]].reset_index(drop=True)
+
+
+def window_coverage_stats(dataset, index_path: str) -> pd.DataFrame:
+    """Read ``frac_wet`` (and the intensity columns, if any) of a dataset's windows from its index.
+
+    The indexed dataset loads only the statistics its selector needs (see
+    ``_load_sampling_index``), so the coverage statistics are read here for
+    the dataset's time range and matched to its candidates.
+
+    Parameters
+    ----------
+    dataset : SourceDataIndexedDataset
+        Dataset whose candidates to look up.
+    index_path : str
+        The sampling index (parquet) the dataset was built from.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``frac_wet`` and, if the index has them, ``INTENSITY_COLUMNS``, one
+        row per candidate, in candidate order.
+
+    Raises
+    ------
+    ValueError
+        If the index's wet threshold isn't 0.1 mm/h (or 7 dBZ), see
+        ``check_coverage_threshold``.
+    """
+    try:
+        params = read_sampling_parameters(index_path)
+    except KeyError:
+        params = None
+    check_coverage_threshold(params, index_path)
+    columns = ["frac_wet", *intensity_columns(params, set(pq.read_schema(index_path).names))]
+    # `_time_index_slice` is the dataset's (private) slice of the Zarr's time axis: its
+    # candidates' `t` are rebased onto it, the index's are absolute.
+    offset = dataset._time_index_slice.start if dataset._time_index_slice is not None else 0
+    candidates = dataset.candidates
+    t = candidates["t"].to_numpy(np.int64) + offset
+    filters = [("t", ">=", int(t.min())), ("t", "<=", int(t.max()))] if len(t) else None
+    index = pq.read_table(index_path, columns=["t", "x", "y", *columns], filters=filters).to_pandas()
+    index["t"] = index["t"].astype(np.int64) - offset
+    stats = lookup_index_columns(candidates, index, columns)
+    logger.info("coverage statistics {} for {} windows from {}", columns, len(stats), index_path)
+    return stats
+
+
+def report_bin_counts(counts: dict[str, int], n_total: int, min_windows: int, what: str) -> None:
+    """Print the number of windows per bin and warn about bins too small for a stable score.
+
+    Parameters
+    ----------
+    counts : dict of str to int
+        Windows scored per bin.
+    n_total : int
+        Windows the bins are drawn from, for the shares.
+    min_windows : int
+        Bins with fewer windows get a warning.
+    what : str
+        Description of the windows, for the header.
+    """
+    print(f"\nWindows per bin ({what}, {n_total} windows):")
+    for label, n in counts.items():
+        share = n / n_total if n_total else float("nan")
+        print(f"  {label:22s} {n:8d}  {share:7.2%}")
+    for label, n in counts.items():
+        if n < min_windows:
+            logger.warning(
+                "bin {!r} has {} windows (< {}): too few for a stable score{}",
+                label,
+                n,
+                min_windows,
+                ", not scored" if n == 0 else "",
+            )
 
 
 def build_config(args: argparse.Namespace) -> fdl.Config:
@@ -427,8 +713,9 @@ def check_checkpoints(args: argparse.Namespace) -> pd.DataFrame:
     keep, i.e. the rain-weighted mix the model trains on).
 
     Returns one row per checkpoint and per reference forecast (persistence,
-    always-dry), with the loss over all uniform windows, per quantile bin of
-    their index ``mean`` (dry to wet), and over the trainlike windows.
+    always-dry), with the loss over all uniform windows, per bin of them
+    (``--bins-by``: H1's coverage bins, or quantile bins of the index
+    ``mean``), and over the trainlike windows.
     """
     cfg = with_val_window_start(build_config(args), "first")
     dm = fdl.build(cfg.data)
@@ -442,12 +729,22 @@ def check_checkpoints(args: argparse.Namespace) -> pd.DataFrame:
         times = window_start_times(ds)
         logger.info("fixed {} subset: {} windows from {} to {}", name, len(ds), times.min(), times.max())
 
-    # the dataset loads only the index's `mean` statistic (see `_load_sampling_index`)
-    bins = quantile_bins(val.candidates["mean"].to_numpy(dtype=float), args.bins)
     subsets = {"all": (val, np.arange(len(val)))}
-    for i, b in enumerate(bins):
-        m = val.candidates["mean"].iloc[b]
-        subsets[f"mean q{i + 1} [{m.min():.3g}, {m.max():.3g}]"] = (val, b)
+    if args.bins_by == "coverage":
+        bins = coverage_bins(window_coverage_stats(val, cfg.data.dataset_factory.index_path))
+        report_bin_counts(
+            {label: len(pos) for label, (_, _, pos) in bins.items()},
+            len(val),
+            args.min_bin_windows,
+            "fixed uniform subset",
+        )
+        subsets.update({label: (val, pos) for label, (_, _, pos) in bins.items()})
+    else:
+        # the dataset loads only the index's `mean` statistic (see `_load_sampling_index`)
+        bins = quantile_bins(val.candidates["mean"].to_numpy(dtype=float), args.bins)
+        for i, b in enumerate(bins):
+            m = val.candidates["mean"].iloc[b]
+            subsets[f"mean q{i + 1} [{m.min():.3g}, {m.max():.3g}]"] = (val, b)
     m = trainlike.candidates["mean"]
     subsets[f"trainlike [{m.min():.3g}, {m.max():.3g}]"] = (trainlike, np.arange(len(trainlike)))
 
@@ -459,15 +756,19 @@ def check_checkpoints(args: argparse.Namespace) -> pd.DataFrame:
     for label, ckpt, reference in entries:
         row = {"forecast": label}
         for name, (ds, idx) in subsets.items():
+            if len(idx) == 0:  # an empty bin: kept as a column, so tables of runs line up
+                row[name] = np.nan
+                continue
             loader = val_loader(dm, Subset(ds, idx.tolist()))
             row[name] = score(build_module(cfg, reference), loader, ckpt, seed=args.seed)
             logger.info("{} {}: val_loss={:.5f}", label, name, row[name])
         rows.append(row)
 
     with pd.option_context("display.width", 300, "display.max_columns", 20, "display.max_colwidth", 90):
+        bins_by = "coverage bins" if args.bins_by == "coverage" else "`mean` bins"
         print(
             f"\nval_loss on fixed windows strided across the val period (seed {args.seed}): "
-            f"{len(val)} uniform (all + `mean` bins), {len(trainlike)} trainlike:"
+            f"{len(val)} uniform (all + {bins_by}), {len(trainlike)} trainlike:"
         )
         print(pd.DataFrame(rows).to_string(index=False, float_format=lambda x: f"{x:.5f}"))
     return pd.DataFrame(rows)
@@ -540,28 +841,71 @@ def load_checkpoint_weights(module, ckpt_path: str) -> int:
     return int(ckpt["global_step"])
 
 
-def check_bins(args: argparse.Namespace) -> pd.DataFrame:
-    """Score each checkpoint, and the reference forecasts, per intensity bin of the index ``mean``.
+def build_coverage_bins(stats: pd.DataFrame, per_bin: int) -> list[tuple[str, float, float, np.ndarray]]:
+    """Pick up to ``per_bin`` positions in each of H1's coverage bins, spread evenly within it.
 
-    Each bin holds up to ``--per-bin`` val windows strided across the val
-    period, so wet bins are as well sampled as dry ones. The result is written
-    to ``--out`` as CSV, one row per forecast and bin, for
-    ``plot_bin_curves.py`` in the project notes.
+    Parameters
+    ----------
+    stats : pandas.DataFrame
+        Per-window ``frac_wet`` (and optionally ``INTENSITY_COLUMNS``), in
+        candidate order.
+    per_bin : int
+        Maximum number of windows per bin.
+
+    Returns
+    -------
+    list of (str, float, float, numpy.ndarray)
+        ``(label, lower, upper, positions)`` per bin of ``coverage_bins``, with
+        ``lower`` and ``upper`` on ``frac_wet``; empty bins have no positions.
+    """
+    return [
+        (label, lo, hi, members[strided_positions(len(members), per_bin)] if len(members) else members)
+        for label, (lo, hi, members) in coverage_bins(stats).items()
+    ]
+
+
+def check_bins(args: argparse.Namespace) -> pd.DataFrame:
+    """Score each checkpoint, and the reference forecasts, per bin of val windows.
+
+    The bins are H1's coverage bins (``--bins-by coverage``) or the dBZ
+    ``--bin-edges`` on the index ``mean`` (``--bins-by mean``). Each bin holds
+    up to ``--per-bin`` val windows strided across the val period, so rare
+    bins are as well sampled as common ones. The result is written to
+    ``--out`` as CSV, one row per forecast and bin, for ``plot_bin_curves.py``
+    in the project notes.
 
     Returns
     -------
     pandas.DataFrame
-        Columns ``forecast``, ``run_id``, ``global_step``, ``bin``, ``lower``,
-        ``upper``, ``n_windows`` and ``val_loss``.
+        Columns ``forecast``, ``run_id``, ``global_step``, ``bin``,
+        ``statistic`` (the binned index column), ``lower``, ``upper``,
+        ``n_windows`` and ``val_loss``.
     """
     cfg = with_val_window_start(build_config(args), "first")
     dm = fdl.build(cfg.data)
     dm.setup("validate")
     val = dm.val_dataset
-    # the dataset loads only the index's `mean` statistic (see `_load_sampling_index`)
-    bins = build_intensity_bins(val.candidates["mean"].to_numpy(dtype=float), args.bin_edges, args.per_bin)
-    for label, _, _, pos in bins:
-        logger.info("bin {}: {} windows", label, len(pos))
+    if args.bins_by == "coverage":
+        statistic = "frac_wet"
+        stats = window_coverage_stats(val, cfg.data.dataset_factory.index_path)
+        report_bin_counts(
+            {label: len(pos) for label, (_, _, pos) in coverage_bins(stats).items()},
+            len(val),
+            args.min_bin_windows,
+            "whole val set",
+        )
+        bins = build_coverage_bins(stats, args.per_bin)
+    else:
+        statistic = "mean"
+        # the dataset loads only the index's `mean` statistic (see `_load_sampling_index`)
+        bins = build_intensity_bins(val.candidates["mean"].to_numpy(dtype=float), args.bin_edges, args.per_bin)
+    report_bin_counts(
+        {label: len(pos) for label, _, _, pos in bins},
+        len(val),
+        args.min_bin_windows,
+        f"scored, up to {args.per_bin} per bin",
+    )
+    bins = [b for b in bins if len(b[3])]
 
     entries = [(ckpt, ckpt, None) for ckpt in args.checkpoint]
     if not args.no_references:
@@ -580,6 +924,7 @@ def check_bins(args: argparse.Namespace) -> pd.DataFrame:
                     "run_id": read_checkpoint_run_id(ckpt) if ckpt is not None else "",
                     "global_step": step,
                     "bin": bin_label,
+                    "statistic": statistic,
                     "lower": lo,
                     "upper": hi,
                     "n_windows": len(pos),
@@ -591,7 +936,8 @@ def check_bins(args: argparse.Namespace) -> pd.DataFrame:
     logger.info("wrote {}", args.out)
     with pd.option_context("display.width", 300, "display.max_columns", 30, "display.max_colwidth", 60):
         table = df.pivot_table(index="forecast", columns="bin", values="val_loss", sort=False)
-        print(f"\nval_loss per bin of the index `mean` (dBZ), up to {args.per_bin} windows per bin (seed {args.seed}):")
+        what = "H1's coverage bins (`frac_wet`)" if args.bins_by == "coverage" else "bin of the index `mean` (dBZ)"
+        print(f"\nval_loss per {what}, up to {args.per_bin} windows per bin (seed {args.seed}):")
         print(table.to_string(float_format=lambda x: f"{x:.4f}"))
     return df
 
@@ -610,13 +956,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--limit-batches", type=int, default=100, help="noise: limit_val_batches, as in training")
     p.add_argument("--repeats", type=int, default=5, help="noise: repeats per mode")
     p.add_argument("--n-windows", type=int, default=2000, help="checkpoints: size of the fixed val subset")
-    p.add_argument("--bins", type=int, default=3, help="checkpoints: quantile bins of the index `mean`")
+    p.add_argument(
+        "--bins-by",
+        choices=["coverage", "mean"],
+        default="coverage",
+        help="checkpoints, bins: H1's bins by share of wet pixels (`frac_wet`), or the October bins on the "
+        "index `mean` (--bins quantiles, --bin-edges)",
+    )
+    p.add_argument(
+        "--min-bin-windows",
+        type=int,
+        default=MIN_BIN_WINDOWS,
+        help="checkpoints, bins: warn about bins with fewer windows (too few for a stable score)",
+    )
+    p.add_argument(
+        "--bins", type=int, default=3, help="checkpoints with --bins-by mean: quantile bins of the index `mean`"
+    )
     p.add_argument("--seed", type=int, default=0, help="seed for the fixed-noise scores")
     p.add_argument(
         "--no-references", action="store_true", help="checkpoints, bins: skip the persistence and always-dry rows"
     )
     p.add_argument(
-        "--bin-edges", type=float, nargs="+", default=DEFAULT_BIN_EDGES, help="bins: edges (dBZ) on the index `mean`"
+        "--bin-edges",
+        type=float,
+        nargs="+",
+        default=DEFAULT_BIN_EDGES,
+        help="bins with --bins-by mean: edges (dBZ) on the index `mean`",
     )
     p.add_argument("--per-bin", type=int, default=500, help="bins: windows per bin")
     p.add_argument("--out", default="val_bins.csv", help="bins: output CSV")
