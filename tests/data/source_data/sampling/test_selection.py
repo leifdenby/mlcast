@@ -130,7 +130,7 @@ def warnings_logged() -> Iterator[list[str]]:
 
 
 def test_importance_selector_warns_on_dbz_statistics(warnings_logged: list[str]) -> None:
-    """A reflectivity index with native (dBZ) statistics, e.g. one built before schema v2."""
+    """A reflectivity index with statistics in dBZ, e.g. one built before schema v2."""
     ImportanceSelector().check_index(_params(schema_version=1))
     assert len(warnings_logged) == 1
     assert "dBZ" in warnings_logged[0] and "'mean'" in warnings_logged[0]

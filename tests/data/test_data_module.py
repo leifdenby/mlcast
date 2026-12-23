@@ -373,3 +373,45 @@ def test_data_module_injects_train_selector_only_on_train() -> None:
     assert dm.train_dataset.kwargs["selector"] is train_s
     assert dm.val_dataset.kwargs["selector"] is eval_s
     assert dm.test_dataset.kwargs["selector"] is eval_s
+
+
+def test_data_module_window_start_is_passed_per_split() -> None:
+    """Each split's `window_start` goes to its dataset; splits not in the mapping get none."""
+    dataset_factory = functools.partial(MockDataset, zarr_path="mock.zarr")
+    splits = {
+        "time": {
+            "train": ("2016-01-01", "2021-12-31"),
+            "val": ("2022-01-01", "2022-12-31"),
+            "test": ("2023-01-01", "2023-12-31"),
+        }
+    }
+
+    dm = SourceDataDataModule(
+        dataset_factory=dataset_factory,
+        splits=splits,
+        window_start={"train": "random", "val": "first", "test": "first"},
+    )
+    dm.setup()
+    assert dm.train_dataset.kwargs["window_start"] == "random"
+    assert dm.val_dataset.kwargs["window_start"] == "first"
+    assert dm.test_dataset.kwargs["window_start"] == "first"
+
+    dm = SourceDataDataModule(dataset_factory=dataset_factory, splits=splits, window_start={"val": "first"})
+    dm.setup()
+    assert "window_start" not in dm.train_dataset.kwargs
+    assert dm.val_dataset.kwargs["window_start"] == "first"
+    assert "window_start" not in dm.test_dataset.kwargs
+
+    # unset by default: the factory gets no extra argument
+    dm = SourceDataDataModule(dataset_factory=dataset_factory, splits=splits)
+    dm.setup()
+    assert all("window_start" not in ds.kwargs for ds in (dm.train_dataset, dm.val_dataset, dm.test_dataset))
+
+
+def test_data_module_window_start_rejects_unknown_split() -> None:
+    with pytest.raises(ValueError, match="window_start has keys"):
+        SourceDataDataModule(
+            dataset_factory=functools.partial(MockDataset, zarr_path="mock.zarr"),
+            splits={"time": {"train": 0.5, "val": 0.2, "test": 0.3}},
+            window_start={"validation": "first"},
+        )

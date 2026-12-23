@@ -386,6 +386,13 @@ scheme by subclassing `CandidateSelector`, decorating it with
 `@register_selector("name")`, and selecting it from a config via
 `get_selector("name", ...)`.
 
+A sample (`input_steps + forecast_steps` steps) may be shorter than the
+index's `time_depth`. By default it then starts at a random offset in its
+window, drawn on every access. The data module's per-split `window_start`
+can change that, e.g. `{"train": "random", "val": "first", "test": "first"}`
+so that val and test samples start at their window's first step and stay the
+same on every pass.
+
 ## Project Structure
 
 ```

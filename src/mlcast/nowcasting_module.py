@@ -45,6 +45,13 @@ class NowcastLightningModule(pl.LightningModule):
     lr_scheduler : Callable[..., torch.optim.lr_scheduler.LRScheduler] or None, optional
         A callable (e.g., a ``functools.partial``) that takes an optimizer
         and returns an instantiated learning rate scheduler. Default is ``None``.
+    val_seed : int or None, optional
+        If given, torch's random number generators (CPU and CUDA) are seeded
+        with it at the start of every validation pass, so the ensemble noise is
+        the same on every pass and a fixed val set gets the same ``val_loss``
+        each time. The generators' previous state is restored at the end of the
+        pass, so training's random stream is not reset by validation. Default
+        ``None`` leaves the noise random, as in training.
     """
 
     def __init__(
@@ -56,6 +63,7 @@ class NowcastLightningModule(pl.LightningModule):
         masked_loss: bool = False,
         optimizer: Callable[..., torch.optim.Optimizer] | None = None,
         lr_scheduler: Callable[..., torch.optim.lr_scheduler.LRScheduler] | None = None,
+        val_seed: int | None = None,
     ) -> None:
         super().__init__()
         # Explicitly save hyperparameters that are accessed later via self.hparams
@@ -71,6 +79,8 @@ class NowcastLightningModule(pl.LightningModule):
             masked_loss=masked_loss,
         )
         self.log_images_iterations = [50, 100, 200, 500, 750, 1000, 2000, 5000]
+        self.val_seed = val_seed
+        self._rng_state_before_val: tuple[torch.Tensor, list[torch.Tensor]] | None = None
 
     @jaxtyped(typechecker=beartype)
     def forward(
@@ -202,6 +212,25 @@ class NowcastLightningModule(pl.LightningModule):
             The validation loss.
         """
         return self.shared_step(batch, split="val", ensemble_size=10)
+
+    def on_validation_epoch_start(self) -> None:
+        """Seed torch's generators with ``val_seed`` (if set), keeping their state to restore after."""
+        if self.val_seed is None:
+            return
+        cuda_state = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []
+        self._rng_state_before_val = (torch.get_rng_state(), cuda_state)
+        # seeds the CPU generator and every CUDA device's, like `pl.seed_everything` does for torch
+        torch.manual_seed(self.val_seed)
+
+    def on_validation_epoch_end(self) -> None:
+        """Restore the generator state saved by :meth:`on_validation_epoch_start`."""
+        if self._rng_state_before_val is None:
+            return
+        cpu_state, cuda_state = self._rng_state_before_val
+        torch.set_rng_state(cpu_state)
+        if cuda_state:
+            torch.cuda.set_rng_state_all(cuda_state)
+        self._rng_state_before_val = None
 
     def test_step(self, batch: dict[str, torch.Tensor], _batch_idx: int) -> torch.Tensor:
         """Execute a single test step.

@@ -44,10 +44,10 @@ def _summary_grid(path: str) -> Table:
     grid.add_row("Max NaN", f"🔍  {meta.max_nan:,} per datacube")
     grid.add_row(
         "Data kind",
-        f"💧  {meta.data_kind} ({meta.units or '?'})   statistics in {meta.stat_units_label}"
-        f"   (wet > {meta.wet_threshold:g} {meta.stat_units_label})",
+        f"💧  {meta.data_kind} ({meta.units or '?'})   statistics in {meta.stat_units}"
+        f"   (wet > {meta.wet_threshold:g} {meta.stat_units})",
     )
-    if meta.stat_units == "mm/h":
+    if meta.data_kind == "reflectivity" and meta.stat_units == "mm/h":
         grid.add_row("Z-R", f"📐  Z = {meta.zr_a:g} R^{meta.zr_b:g}, <= {meta.zr_dbz_floor:g} dBZ -> 0 mm/h")
     grid.add_row("Rows", f"🔢  {pq.read_metadata(path).num_rows:,}")
     grid.add_row("Schema", f"📐  v{meta.schema_version}")

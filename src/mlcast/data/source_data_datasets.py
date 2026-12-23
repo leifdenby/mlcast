@@ -9,7 +9,7 @@ import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 import cf_xarray  # noqa: F401
 import numpy as np
@@ -358,6 +358,9 @@ class SourceDataDatasetBase(Dataset, ABC):
     def __getitem__(self, idx: int) -> DatasetSample: ...
 
 
+WINDOW_START_OPTIONS = ("random", "first")
+
+
 class SourceDataIndexedDataset(SourceDataDatasetBase):
     """PyTorch dataset yielding Zarr crops at locations read from a precomputed index.
 
@@ -400,6 +403,20 @@ class SourceDataIndexedDataset(SourceDataDatasetBase):
         ``None`` keeps every candidate.
     selection_seed : int, optional
         Seed for the selector's one-time selection. Default ``42``.
+    window_start : {"random", "first"}, optional
+        Where a sample (``input_steps + forecast_steps`` steps) starts within
+        its indexed window of ``time_depth`` steps, when it is shorter than the
+        window. ``"random"`` (default): at a random offset, drawn afresh on
+        every access (for training). ``"first"``: always at the window's first
+        step, so a sample's data is the same on every access (for a fixed
+        evaluation set). A sample that fills its window starts at its first
+        step either way; a sample longer than its window prints a warning, as
+        before, and starts at the window's first step.
+
+    Raises
+    ------
+    ValueError
+        If ``window_start`` is not one of the values above.
     """
 
     def __init__(
@@ -419,7 +436,10 @@ class SourceDataIndexedDataset(SourceDataDatasetBase):
         storage_options: dict[str, Any] | None = None,
         selector: CandidateSelector | None = None,
         selection_seed: int = 42,
+        window_start: Literal["random", "first"] = "random",
     ) -> None:
+        if window_start not in WINDOW_START_OPTIONS:
+            raise ValueError(f"window_start must be one of {WINDOW_START_OPTIONS}, got {window_start!r}")
         if subset:
             for key in subset:
                 if key != "time":
@@ -465,6 +485,7 @@ class SourceDataIndexedDataset(SourceDataDatasetBase):
             self.candidates = self.candidates.iloc[selected].reset_index(drop=True)
 
         self.dt = time_depth
+        self.window_start = window_start
 
         if self.steps > self.dt:
             print(f"Warning: requested steps ({self.steps}) > sampled time window ({self.dt})")
@@ -504,7 +525,7 @@ class SourceDataIndexedDataset(SourceDataDatasetBase):
         x_slice = slice(int(x0), int(x0) + self.w)
         y_slice = slice(int(y0), int(y0) + self.h)
 
-        if self.steps < self.dt:
+        if self.window_start == "random" and self.steps < self.dt:
             t_start = self.rng.integers(t0, t0 + self.dt - self.steps + 1)
         else:
             t_start = t0

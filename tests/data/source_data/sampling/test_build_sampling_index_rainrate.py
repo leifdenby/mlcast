@@ -2,7 +2,7 @@
 
 `build-sampling-index` converts reflectivity (dBZ) to mm/h with
 `ReflectivityScaling` before `sum`, `mean` and `frac_wet` by default, so no rain
-is 0; `--stat-units native` keeps the statistics in dBZ. Tested on a small
+is 0; `--stat-units dBZ` keeps the statistics in dBZ. Tested on a small
 synthetic dBZ Zarr with DMI's -32 dBZ "no echo" value.
 """
 
@@ -145,8 +145,8 @@ def test_reflectivity_stats_default_to_rain_rate(fp_dbz_zarr: Path, tmp_path: Pa
     assert (index["mean"] >= 0).all()
 
 
-def test_stat_units_native_keeps_dbz(fp_dbz_zarr: Path, tmp_path: Path) -> None:
-    """`--stat-units native` gives the old dBZ statistics and the 7 dBZ wet threshold
+def test_stat_units_dbz_keeps_dbz(fp_dbz_zarr: Path, tmp_path: Path) -> None:
+    """`--stat-units dBZ` gives the old dBZ statistics and the 7 dBZ wet threshold
     (without rain-rate columns, no Z-R constants are recorded)."""
     out = tmp_path / "index.parquet"
     assert (
@@ -156,7 +156,7 @@ def test_stat_units_native_keeps_dbz(fp_dbz_zarr: Path, tmp_path: Path) -> None:
             "--device",
             "cpu",
             "--stat-units",
-            "native",
+            "dBZ",
             "--wet-fraction-thresholds",
             "--saturated-rr-scale",
             "none",
@@ -165,10 +165,10 @@ def test_stat_units_native_keeps_dbz(fp_dbz_zarr: Path, tmp_path: Path) -> None:
     )
 
     params = read_sampling_parameters(str(out))
-    assert params.stat_units == "native"
+    assert params.stat_units == "dBZ"
     assert params.zr_a is None and params.zr_b is None and params.zr_dbz_floor is None
     assert params.wet_threshold == pytest.approx(7.0)
-    assert params.has_reflectivity_stats and params.stat_units_label == "dBZ"
+    assert params.has_reflectivity_stats
 
     index = pq.read_table(out).to_pandas()
     _assert_stats_match(index, _synthetic_dbz(), wet_threshold=7.0)
@@ -176,29 +176,57 @@ def test_stat_units_native_keeps_dbz(fp_dbz_zarr: Path, tmp_path: Path) -> None:
     assert (dry["mean"] == NO_ECHO_DBZ).all()
 
 
-def test_rain_rate_and_native_indexes_have_the_same_rows(fp_dbz_zarr: Path, tmp_path: Path) -> None:
+def test_mmh_and_dbz_indexes_have_the_same_rows(fp_dbz_zarr: Path, tmp_path: Path) -> None:
     """The conversion changes the statistics only: candidates and nan_count are identical."""
-    mmh, native = tmp_path / "mmh.parquet", tmp_path / "native.parquet"
+    mmh, dbz = tmp_path / "mmh.parquet", tmp_path / "dbz.parquet"
     assert _build(fp_dbz_zarr, mmh, "--device", "cpu") == 0
-    assert _build(fp_dbz_zarr, native, "--device", "cpu", "--stat-units", "native") == 0
+    assert _build(fp_dbz_zarr, dbz, "--device", "cpu", "--stat-units", "dBZ") == 0
     cols = ["t", "x", "y", "nan_count"]
-    pd.testing.assert_frame_equal(pq.read_table(mmh).to_pandas()[cols], pq.read_table(native).to_pandas()[cols])
+    pd.testing.assert_frame_equal(pq.read_table(mmh).to_pandas()[cols], pq.read_table(dbz).to_pandas()[cols])
 
 
-def test_stat_units_mmh_rejected_for_rain_rate_data(tmp_path: Path) -> None:
-    """Rain-rate data is already in mm/h; asking to convert it is an error."""
-    path = tmp_path / "rr.zarr"
+def _write_rain_rate_zarr(path: Path, units: str) -> Path:
+    """A small rain-rate Zarr with 2 mm/h (in the given units attribute) everywhere."""
     times = pd.date_range("2024-06-01", periods=T_TOTAL, freq="10min")
     ds = xr.Dataset(
-        {"RR": (("time", "y", "x"), np.zeros((T_TOTAL, NY, NX), dtype=np.float32))},
+        {"RR": (("time", "y", "x"), np.full((T_TOTAL, NY, NX), 2.0, dtype=np.float32))},
         coords={"time": times, "y": np.arange(NY), "x": np.arange(NX)},
     )
-    ds["RR"].attrs = {"standard_name": "rainfall_flux", "units": "mm/h"}
+    ds["RR"].attrs = {"standard_name": "rainfall_flux", "units": units}
     ds.to_zarr(path, mode="w")
+    return path
+
+
+@pytest.mark.parametrize("extra", [(), ("--stat-units", "mm/h")])
+def test_rain_rate_data_is_taken_as_is_in_mmh(tmp_path: Path, extra: tuple[str, ...]) -> None:
+    """Rain-rate data gets statistics in mm/h, by default and on request, with no conversion."""
+    path = _write_rain_rate_zarr(tmp_path / "rr.zarr", units="kg m-2 h-1")
     out = tmp_path / "index.parquet"
-    assert _build(path, out, "--device", "cpu", "--stat-units", "mm/h", data_var="RR") == 1
-    assert _build(path, out, "--device", "cpu", data_var="RR") == 0
-    assert read_sampling_parameters(str(out)).stat_units == "native"
+    assert _build(path, out, "--device", "cpu", *extra, data_var="RR") == 0
+
+    params = read_sampling_parameters(str(out))
+    assert params.stat_units == "mm/h"
+    assert params.wet_threshold == pytest.approx(0.1)
+    assert params.zr_a is None and params.zr_b is None and params.zr_dbz_floor is None
+    index = pq.read_table(out).to_pandas()
+    assert len(index) > 0
+    np.testing.assert_allclose(index["mean"], 2.0)
+
+
+def test_stat_units_dbz_rejected_for_rain_rate_data(tmp_path: Path) -> None:
+    path = _write_rain_rate_zarr(tmp_path / "rr.zarr", units="mm/h")
+    out = tmp_path / "index.parquet"
+    assert _build(path, out, "--device", "cpu", "--stat-units", "dBZ", data_var="RR") == 1
+    assert not out.exists()
+
+
+def test_rain_rate_data_not_in_mmh_is_rejected(tmp_path: Path) -> None:
+    """A rainfall_flux in kg m-2 s-1 would be labelled mm/h; `--data-kind rainrate` overrides."""
+    path = _write_rain_rate_zarr(tmp_path / "rr.zarr", units="kg m-2 s-1")
+    out = tmp_path / "index.parquet"
+    assert _build(path, out, "--device", "cpu", data_var="RR") == 1
+    assert not out.exists()
+    assert _build(path, out, "--device", "cpu", "--data-kind", "rainrate", data_var="RR") == 0
 
 
 def test_rain_rate_mean_separates_shower_from_near_dry() -> None:
@@ -227,7 +255,7 @@ def test_rain_rate_mean_separates_shower_from_near_dry() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA GPU available")
-@pytest.mark.parametrize("stat_units", ["mm/h", "native"])
+@pytest.mark.parametrize("stat_units", ["mm/h", "dBZ"])
 def test_gpu_build_matches_cpu(fp_dbz_zarr: Path, tmp_path: Path, stat_units: str) -> None:
     """The GPU path applies the same conversion as the CPU path."""
     cpu, gpu = tmp_path / "cpu.parquet", tmp_path / "gpu.parquet"
@@ -285,12 +313,12 @@ def test_wet_fraction_per_threshold_default_columns(fp_dbz_zarr: Path, tmp_path:
 
 def test_wet_fraction_per_threshold_same_in_dbz(fp_dbz_zarr: Path, tmp_path: Path) -> None:
     """With dBZ statistics the thresholds are compared in dBZ and give the same columns."""
-    mmh, native = tmp_path / "mmh.parquet", tmp_path / "native.parquet"
+    mmh, dbz = tmp_path / "mmh.parquet", tmp_path / "dbz.parquet"
     assert _build(fp_dbz_zarr, mmh, "--device", "cpu") == 0
-    assert _build(fp_dbz_zarr, native, "--device", "cpu", "--stat-units", "native") == 0
-    params = read_sampling_parameters(str(native))
-    assert params.stat_units == "native" and params.zr_a == ReflectivityScaling().a
-    a, b = pq.read_table(mmh).to_pandas(), pq.read_table(native).to_pandas()
+    assert _build(fp_dbz_zarr, dbz, "--device", "cpu", "--stat-units", "dBZ") == 0
+    params = read_sampling_parameters(str(dbz))
+    assert params.stat_units == "dBZ" and params.zr_a == ReflectivityScaling().a
+    a, b = pq.read_table(mmh).to_pandas(), pq.read_table(dbz).to_pandas()
     cols = [c for c in params.extra_columns if c.startswith("frac_wet_")]
     assert len(cols) == 6
     pd.testing.assert_frame_equal(a[cols], b[cols])
@@ -328,7 +356,7 @@ def _expected_saturated_mean(rain_rate: np.ndarray, rows: pd.DataFrame, scale: f
     return np.asarray(out)
 
 
-@pytest.mark.parametrize("stat_units", ["mm/h", "native"])
+@pytest.mark.parametrize("stat_units", ["mm/h", "dBZ"])
 def test_saturated_rain_rate_mean(fp_dbz_zarr: Path, tmp_path: Path, stat_units: str) -> None:
     """`mean_saturated_rr_1` is the window nanmean of 1 - exp(-RR / 1 mm/h), with the scale in the
     metadata, also when the other statistics stay in dBZ."""

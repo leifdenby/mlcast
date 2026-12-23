@@ -7,9 +7,18 @@ exact, float sum/mean to ``allclose`` (GPU float reduction order differs).
 
 from __future__ import annotations
 
+from pathlib import Path
+from unittest.mock import patch
+
 import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 import torch
+from numpy._core import multiarray as _np_multiarray
+
+# Reuse the CLI test's zarr writer and runner.
+from test_build_sampling_index_cli import T_TOTAL, _run_stats, _write_zarr
 
 # Reuse the CPU test's data generator, brute force, lexsort, and cases.
 from test_build_sampling_index_process import CASES, _brute_force, _lexsort, _make_data
@@ -74,3 +83,25 @@ def test_gpu_matches_cpu_and_brute(seed, deltas, steps, max_nan, wet_thr, start_
     assert np.allclose(gpu["frac_wet"], cpu["frac_wet"], rtol=1e-6, atol=1e-7), "frac_wet vs CPU"
     assert np.allclose(gpu["sum"], ref["sum"], rtol=1e-4, atol=1e-2), "sum mismatch vs brute"
     assert np.allclose(gpu["mean"], ref["mean"], rtol=1e-4, atol=1e-3, equal_nan=True), "mean mismatch"
+
+
+def test_gpu_scan_runs_without_numpy_hugepages(tmp_path: Path) -> None:
+    """The GPU path reads and processes every chunk with numpy's huge-page advice
+    off (it stalled build-sampling-index on superjuice, see
+    `_numpy_hugepages_disabled`), and restores the setting afterwards."""
+    store = _write_zarr(tmp_path / "ten_min.zarr", pd.date_range("2024-01-01", periods=T_TOTAL, freq="10min"))
+    before = _np_multiarray._get_madvise_hugepage()
+    seen: list[bool] = []
+    real = _sample_stats_gpu.process_chunk
+
+    def spy(*args: object, **kwargs: object) -> dict:
+        seen.append(_np_multiarray._get_madvise_hugepage())
+        return real(*args, **kwargs)
+
+    out = tmp_path / "stats.parquet"
+    with patch.object(_sample_stats_gpu, "process_chunk", side_effect=spy):
+        code = _run_stats(store, out, "--time-step-minutes", "10", "--device", "cuda")
+    assert code == 0
+    assert pq.read_metadata(out).num_rows > 0
+    assert seen and not any(seen)
+    assert _np_multiarray._get_madvise_hugepage() is before

@@ -12,7 +12,7 @@ statistics are in:
   rain rate).
 
 For reflectivity data the chunk holds either rain rate (``--stat-units mm/h``,
-converted on read) or dBZ (``--stat-units native``). A threshold is compared on
+converted on read) or dBZ (``--stat-units dBZ``). A threshold is compared on
 the chunk's own values: in dBZ the test ``R >= R0`` is ``dBZ >= 10 log10(a R0^b)``
 (the Z-R relation is monotonic), so no conversion is needed for the wet
 fractions; only the saturated mean of a dBZ chunk converts it.

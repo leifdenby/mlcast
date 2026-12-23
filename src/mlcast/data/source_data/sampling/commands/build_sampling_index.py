@@ -5,11 +5,11 @@ one, `nan_count`, `sum`, `mean`, and `frac_wet`, each in O(1) per window
 amortized via a prefix-sum (cumsum) trick, and in the same pass the wet
 fraction per rain-rate threshold (`frac_wet_<threshold>`, the share of pixels
 at or above each threshold in mm/h) and IRENE's sampling statistic
-(`mean_saturated_rr_<s>`, the window mean of 1 - exp(-RR / s)). For reflectivity data the
-statistics are by default taken in rain rate (mm/h): each chunk is converted
+(`mean_saturated_rr_<s>`, the window mean of 1 - exp(-RR / s)). The statistics
+are by default taken in rain rate (mm/h): reflectivity data is converted chunk by chunk
 with `ReflectivityScaling` (Marshall-Palmer, <= dbz_floor -> 0 mm/h) first,
-so no rain is 0 and `mean` rises with rain from zero; `--stat-units native`
-keeps them in dBZ. The survivors (those passing
+so no rain is 0 and `mean` rises with rain from zero; `--stat-units dBZ`
+keeps its statistics in dBZ. The survivors (those passing
 the `max_nan`, stride, and time-continuity filters) are written to a
 sampling index (a parquet file) whose contract is defined in
 `sampling_index_spec`. Downstream, `SourceDataIndexedDataset` reads the index
@@ -25,6 +25,8 @@ from __future__ import annotations
 import argparse
 import os
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import partial
 from multiprocessing import Pool
 from queue import Queue
@@ -39,6 +41,11 @@ import pyarrow.parquet as pq
 import xarray as xr
 import zarr
 from loguru import logger
+
+# numpy's switch for madvise(MADV_HUGEPAGE) on large allocations lives in this private
+# module (numpy >= 2; the public `numpy.core` alias is deprecated). It is the documented way
+# to turn the behaviour off at runtime; see `_numpy_hugepages_disabled`.
+from numpy._core import multiarray as _np_multiarray
 from rich.panel import Panel
 from rich.progress import (
     BarColumn,
@@ -58,9 +65,9 @@ from ..console import console
 from ..sampling_index_spec import SamplingParameters, build_schema
 from ..units import (
     DEFAULT_WET_FRACTION_THRESHOLDS,
-    default_stat_units,
     default_wet_threshold,
     detect_data_kind,
+    is_mm_per_hour,
 )
 from ._rain_rate_columns import RainRateColumns
 
@@ -108,8 +115,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=None,
         help="Wet-pixel threshold in the units of the statistics (see --stat-units). "
-        "If omitted: 0.1 mm/h for rain rate (including reflectivity converted to mm/h), "
-        "7 dBZ for reflectivity with --stat-units native.",
+        "If omitted: 0.1 for mm/h, 7 for dBZ.",
     )
     parser.add_argument(
         "--wet-fraction-thresholds",
@@ -135,19 +141,19 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--stat-units",
-        choices=["mm/h", "native"],
-        default=None,
-        help="Units of the sum/mean/frac_wet statistics. 'mm/h' converts reflectivity to rain rate "
-        "(Marshall-Palmer, a=200, b=1.6, <= 0 dBZ -> 0 mm/h) before the statistics, so no rain is 0; "
-        "'native' keeps the data's own units (dBZ). If omitted: 'mm/h' for reflectivity, "
-        "'native' for rain-rate data.",
+        choices=["mm/h", "dBZ"],
+        default="mm/h",
+        help="Units of the sum/mean/frac_wet statistics. 'mm/h' (default) takes rain-rate data as is and "
+        "converts reflectivity to rain rate (Marshall-Palmer, a=200, b=1.6, <= 0 dBZ -> 0 mm/h) first, "
+        "so no rain is 0. 'dBZ' keeps reflectivity as is and is an error for rain-rate data.",
     )
     parser.add_argument(
         "--data-kind",
         choices=["rainrate", "reflectivity"],
         default=None,
         help="Override the data-kind auto-detection from zarr attrs. "
-        "Needed only if the variable has non-standard attributes.",
+        "Needed only if the variable has non-standard attributes. 'rainrate' also asserts that "
+        "the data is in mm/h, whatever its units attribute says.",
     )
     parser.add_argument(
         "--time-step-minutes",
@@ -497,6 +503,40 @@ def _resolve_device(requested: str) -> tuple[str, str]:
     return "cpu", "cpu (bottleneck)"
 
 
+@contextmanager
+def _numpy_hugepages_disabled() -> Iterator[None]:
+    """Allocate numpy arrays without ``madvise(MADV_HUGEPAGE)`` inside the block.
+
+    On Linux, numpy advises the kernel to back every allocation of 4 MB or more
+    with transparent huge pages (2 MB). With THP ``defrag`` set to ``madvise``
+    (Ubuntu's default), a page fault on such memory makes the faulting thread
+    compact memory directly when no free 2 MB block is at hand. On a host whose
+    RAM is mostly page cache (superjuice: 1.5 TB, about 1.3 TB cached after
+    reading the radar Zarr over NFS), that compaction mostly fails, and each
+    2 MB fault can then cost about 0.2 s of system time.
+
+    The GPU path suffers most. zarr 3 copies every decoded chunk into the
+    output array on its single event-loop thread (``zarr_io``), so all reader
+    threads wait on that one thread. That thread first-touches a fresh
+    1.3 GB array per time chunk, and when it runs on a fragmented NUMA node the
+    whole build stalls: no reads, one thread in R state, system time growing by
+    1 s per second. With ordinary 4 kB pages the same copy takes about 0.6 s
+    per chunk and never compacts.
+
+    The setting is process-global (not per thread), so it also covers the
+    reader and zarr threads. The previous value is restored on exit.
+
+    Yields
+    ------
+    None
+    """
+    previous = _np_multiarray._set_madvise_hugepage(False)
+    try:
+        yield
+    finally:
+        _np_multiarray._set_madvise_hugepage(previous)
+
+
 def _prefetched(read_fn, items, lookahead: int, n_workers: int):
     """Yield ``read_fn(item)`` results in submission order, keeping up to
     `lookahead` reads in flight across `n_workers` threads.
@@ -579,24 +619,28 @@ def run(args: argparse.Namespace) -> int:
             f"(standard_name={var_attrs.get('standard_name')!r}, "
             f"units={var_attrs.get('units')!r})"
         )
+        # `standard_name` alone says nothing about units: CF's canonical rainfall_flux is kg m-2 s-1.
+        if data_kind == "rainrate" and not is_mm_per_hour(var_attrs.get("units")):
+            logger.error(
+                f"Rain-rate data must be in mm/h, got units={var_attrs.get('units')!r}. "
+                "If the data is in mm/h anyway, pass --data-kind rainrate."
+            )
+            return 1
 
-    stat_units = args.stat_units if args.stat_units is not None else default_stat_units(data_kind)
-    if stat_units == "mm/h" and data_kind != "reflectivity":
-        logger.error("--stat-units mm/h converts reflectivity; this data is already rain rate, use 'native'.")
+    stat_units = args.stat_units
+    if stat_units == "dBZ" and data_kind != "reflectivity":
+        logger.error("--stat-units dBZ is only for reflectivity data; this data is rain rate, use 'mm/h'.")
         return 1
-    # Reflectivity -> rain rate conversion applied to every chunk (None: keep native units).
-    scaling = ReflectivityScaling() if stat_units == "mm/h" else None
+    # Reflectivity -> rain rate conversion applied to every chunk (None: data already in `stat_units`).
+    scaling = ReflectivityScaling() if data_kind == "reflectivity" and stat_units == "mm/h" else None
     if scaling is not None:
         logger.info(
             f"Statistics in mm/h: Marshall-Palmer Z = {scaling.a:g} R^{scaling.b:g}, "
             f"<= {scaling.dbz_floor:g} dBZ -> 0 mm/h"
         )
 
-    wet_threshold = (
-        args.wet_threshold if args.wet_threshold is not None else default_wet_threshold(data_kind, stat_units)
-    )
-    units_str = "mm/h" if scaling is not None else var_attrs.get("units", "?")
-    logger.info(f"Wet-pixel threshold: {wet_threshold} {units_str}")
+    wet_threshold = args.wet_threshold if args.wet_threshold is not None else default_wet_threshold(stat_units)
+    logger.info(f"Wet-pixel threshold: {wet_threshold} {stat_units}")
 
     # Rain-rate columns: the thresholds are rain rates (mm/h) for every data kind.
     # For reflectivity they need the Z-R relation, also when the statistics stay in
@@ -763,8 +807,8 @@ def run(args: argparse.Namespace) -> int:
     cfg.add_row("Time step", f"🕒  {args.time_step_minutes} min")
     cfg.add_row("Datacube", f"🧊  {Dt} × {w} × {h}   stride {step_T} × {step_X} × {step_Y}")
     cfg.add_row("Valid starts", f"✅  {len(valid_starts_gap):,} gap-free")
-    cfg.add_row("Filters", f"🔍  max_nan={max_nan:,}   wet > {wet_threshold:g} {units_str}")
-    cfg.add_row("Data kind", f"💧  {data_kind}   statistics in {units_str}")
+    cfg.add_row("Filters", f"🔍  max_nan={max_nan:,}   wet > {wet_threshold:g} {stat_units}")
+    cfg.add_row("Data kind", f"💧  {data_kind}   statistics in {stat_units}")
     if thresholds:
         cfg.add_row("Wet fraction", f"🌧️  at or above {', '.join(f'{x:g}' for x in thresholds)} mm/h")
     if rain_rate_columns.saturated_column is not None:
@@ -821,7 +865,9 @@ def run(args: argparse.Namespace) -> int:
                 s0, e0 = int(tp[0]), int(tp[1])
                 return (s0, e0), _read_chunk(data, s0 + t_start_idx, e0 + t_start_idx, scaling)
 
-            with progress:
+            # Without huge-page advice: on superjuice the zarr_io thread otherwise
+            # stalls for minutes compacting memory (see _numpy_hugepages_disabled).
+            with _numpy_hugepages_disabled(), progress:
                 task = progress.add_task("🔍 Scanning time chunks (GPU)", total=len(t_starts))
                 for time_range, chunk_np in _prefetched(
                     _read_gpu_chunk, t_pairs, lookahead=n_workers + 2, n_workers=max(1, n_workers)
