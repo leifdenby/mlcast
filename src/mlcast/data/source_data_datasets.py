@@ -21,7 +21,7 @@ from jaxtyping import Float, jaxtyped
 from torch.utils.data import Dataset
 
 from mlcast.data.normalization import NORMALIZATION_REGISTRY
-from mlcast.data.source_data.sampling import CandidateSelector
+from mlcast.data.source_data.sampling import CandidateSelector, SamplingParameters, read_sampling_parameters
 
 
 def _load_sampling_index(path: str) -> pd.DataFrame:
@@ -40,6 +40,20 @@ def _load_sampling_index(path: str) -> pd.DataFrame:
         columns = [c for c in ("t", "x", "y", "mean") if c in available]
         return pq.read_table(path, columns=columns).to_pandas()
     raise ValueError(f"Unsupported sampling index format {suffix!r} for {path!r}; expected .parquet or .csv")
+
+
+def _load_sampling_parameters(path: str) -> SamplingParameters | None:
+    """Return the sampling parameters of a parquet index, or ``None`` if it has none.
+
+    A legacy ``.csv`` index, or a parquet written without ``mlcast.stats``
+    metadata, gives ``None``.
+    """
+    if Path(path).suffix.lower() not in (".parquet", ".pq"):
+        return None
+    try:
+        return read_sampling_parameters(path)
+    except KeyError:
+        return None
 
 
 def _time_range_to_index_slice(
@@ -463,6 +477,7 @@ class SourceDataIndexedDataset(SourceDataDatasetBase):
             self.candidates["t"] = self.candidates["t"] - t_start
 
         if selector is not None:
+            selector.check_index(_load_sampling_parameters(index_path))
             selected = selector.select(self.candidates, np.random.default_rng(selection_seed))
             self.candidates = self.candidates.iloc[selected].reset_index(drop=True)
 

@@ -17,6 +17,9 @@ from abc import ABC, abstractmethod
 
 import numpy as np
 import pandas as pd
+from loguru import logger
+
+from .sampling_index_spec import SamplingParameters
 
 
 class CandidateSelector(ABC):
@@ -25,6 +28,15 @@ class CandidateSelector(ABC):
     @abstractmethod
     def select(self, candidates: pd.DataFrame, rng: np.random.Generator) -> np.ndarray:
         """Return the positions of the kept rows (each selected at most once)."""
+
+    def check_index(self, params: SamplingParameters | None) -> None:
+        """Check that this selector suits an index with these sampling parameters.
+
+        Called by the dataset before :meth:`select`, with the index's metadata
+        (``None`` for an index without any, e.g. a legacy CSV). The default
+        accepts everything; subclasses log a warning for a mismatch.
+        """
+        return None
 
 
 SELECTOR_REGISTRY: dict[str, type[CandidateSelector]] = {}
@@ -95,6 +107,25 @@ class ImportanceSelector(CandidateSelector):
         self.q_min = q_min
         self.scale = scale
         self.mean_weight = mean_weight
+
+    def check_index(self, params: SamplingParameters | None) -> None:
+        """Warn if the weighted column averages reflectivity in dBZ.
+
+        The weight assumes a statistic that is 0 for no rain (mm/h). A ``mean``
+        or ``sum`` in dBZ is negative for dry and light-rain windows (no echo is
+        often stored far below 0, e.g. -32 dBZ at DMI), so those windows get
+        weights at or below ``q_min`` and are almost never kept. A reflectivity
+        index without a ``stat_units`` entry (schema v1) counts as dBZ.
+        """
+        if params is None or not params.has_reflectivity_stats or self.column not in ("mean", "sum"):
+            return
+        logger.warning(
+            f"ImportanceSelector weights on {self.column!r}, but this index holds reflectivity "
+            f"statistics in {params.stat_units} (schema v{params.schema_version}). The weight "
+            f"assumes 0 means no rain, so windows with a negative {self.column!r} (dry and "
+            f"light rain) are kept with probability about q_min / w.max. Rebuild the index "
+            f"with `mlcast build-sampling-index` (statistics in mm/h by default)."
+        )
 
     def select(self, candidates: pd.DataFrame, rng: np.random.Generator) -> np.ndarray:
         if self.column not in candidates.columns:

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import numpy as np
 import pandas as pd
 import pytest
+from loguru import logger
 
-from mlcast.data.source_data.sampling import ImportanceSelector, UniformSelector, get_selector
+from mlcast.data.source_data.sampling import ImportanceSelector, SamplingParameters, UniformSelector, get_selector
 from mlcast.data.source_data.sampling.selection import SELECTOR_REGISTRY
 
 
@@ -89,3 +92,70 @@ def test_registry_lookup_and_unknown() -> None:
     assert isinstance(get_selector("uniform"), UniformSelector)
     with pytest.raises(ValueError, match="Unknown selector"):
         get_selector("does-not-exist")
+
+
+# --- check_index: warn on reflectivity statistics in dBZ ---------------------------
+
+
+def _params(**overrides: object) -> SamplingParameters:
+    params = {
+        "zarr_path": "dbz.zarr",
+        "data_var": "dbz",
+        "time_var": "time",
+        "start_date": "2024-01-01",
+        "end_date": "2024-12-31",
+        "time_step_minutes": 10,
+        "time_depth": 24,
+        "width": 256,
+        "height": 256,
+        "step_t": 3,
+        "step_x": 16,
+        "step_y": 16,
+        "max_nan": 10000,
+        "wet_threshold": 7.0,
+        "data_kind": "reflectivity",
+        "units": "dBZ",
+    }
+    params.update(overrides)
+    return SamplingParameters.model_validate(params)
+
+
+@pytest.fixture
+def warnings_logged() -> Iterator[list[str]]:
+    """Messages loguru logs at WARNING or above while the test runs."""
+    messages: list[str] = []
+    sink_id = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    yield messages
+    logger.remove(sink_id)
+
+
+def test_importance_selector_warns_on_dbz_statistics(warnings_logged: list[str]) -> None:
+    """A reflectivity index with statistics in dBZ, e.g. one built before schema v2."""
+    ImportanceSelector().check_index(_params(schema_version=1))
+    assert len(warnings_logged) == 1
+    assert "dBZ" in warnings_logged[0] and "'mean'" in warnings_logged[0]
+
+
+@pytest.mark.parametrize(
+    "selector,params",
+    [
+        # rain-rate statistics of reflectivity data: what the selector is built for
+        (
+            ImportanceSelector(),
+            _params(stat_units="mm/h", wet_threshold=0.1, zr_a=200.0, zr_b=1.6, zr_dbz_floor=0.0),
+        ),
+        # rain-rate data
+        (ImportanceSelector(), _params(data_kind="rainrate", units="mm/h", wet_threshold=0.1)),
+        # frac_wet is a fraction in [0, 1] whatever the units of the threshold
+        (ImportanceSelector(column="frac_wet"), _params()),
+        # no metadata (legacy CSV index)
+        (ImportanceSelector(), None),
+        # the uniform selector ignores the statistics
+        (UniformSelector(keep_fraction=0.1), _params()),
+    ],
+)
+def test_no_warning_when_statistics_suit_the_selector(
+    warnings_logged: list[str], selector: ImportanceSelector | UniformSelector, params: SamplingParameters | None
+) -> None:
+    selector.check_index(params)
+    assert warnings_logged == []

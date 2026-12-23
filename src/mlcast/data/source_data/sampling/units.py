@@ -42,9 +42,10 @@ REFLECTIVITY_UNITS = {"dbz", "db"}
 # Defaults chosen to match conventional "meaningful rain" cutoffs:
 #   - 0.1 mm/h is the standard drizzle floor
 #   - 7 dBZ corresponds to R ≈ 0.08 mm/h via Marshall-Palmer, matching it
+# Keyed by the units the sampling-index statistics are taken in.
 DEFAULT_WET_THRESHOLD = {
-    "rainrate": 0.1,
-    "reflectivity": 7.0,
+    "mm/h": 0.1,
+    "dBZ": 7.0,
 }
 
 
@@ -90,9 +91,20 @@ def detect_data_kind(attrs: Mapping[str, object]) -> str:
     )
 
 
-def default_wet_threshold(data_kind: str) -> float:
-    """Conventional wet-pixel threshold for a given data kind."""
+def is_mm_per_hour(units: str | None) -> bool:
+    """True if `units` is a known spelling of mm/h (including kg m-2 h-1)."""
+    return _normalize_units(units) in RAIN_RATE_UNITS
+
+
+def default_wet_threshold(stat_units: str) -> float:
+    """Conventional wet-pixel threshold in the units of the statistics.
+
+    Parameters
+    ----------
+    stat_units
+        ``'mm/h'`` or ``'dBZ'``.
+    """
     try:
-        return DEFAULT_WET_THRESHOLD[data_kind]
+        return DEFAULT_WET_THRESHOLD[stat_units]
     except KeyError:
-        raise ValueError(f"Unknown data_kind {data_kind!r}") from None
+        raise ValueError(f"Unknown stat_units {stat_units!r}") from None

@@ -1,5 +1,6 @@
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import fiddle as fdl
 import numpy as np
@@ -12,7 +13,11 @@ import xarray as xr
 
 from mlcast.config import training_experiment
 from mlcast.data.source_data.sampling import ImportanceSelector, UniformSelector
-from mlcast.data.source_data.sampling.sampling_index_spec import SamplingParameters, build_schema
+from mlcast.data.source_data.sampling.sampling_index_spec import (
+    SamplingParameters,
+    build_schema,
+    read_sampling_parameters,
+)
 from mlcast.data.source_data_datasets import (
     SourceDataIndexedDataset,
     SourceDataRandomSamplingDataset,
@@ -112,6 +117,22 @@ def test_indexed_importance_selection_is_fixed_and_keeps_extremes(fp_test_datase
     # reproducible: same seed -> identical kept set
     ds2 = SourceDataIndexedDataset(**kwargs)
     assert np.array_equal(ds.candidates["t"].to_numpy(), ds2.candidates["t"].to_numpy())
+
+
+def test_indexed_dataset_passes_index_metadata_to_selector(fp_test_dataset: Path, mock_parquet: str) -> None:
+    """The selector sees the index's sampling parameters before it selects."""
+    with patch.object(ImportanceSelector, "check_index") as check_index:
+        SourceDataIndexedDataset(
+            zarr_path=str(fp_test_dataset),
+            index_path=mock_parquet,
+            standard_names=["rainfall_flux"],
+            input_steps=2,
+            forecast_steps=1,
+            width=16,
+            height=16,
+            selector=ImportanceSelector(),
+        )
+    check_index.assert_called_once_with(read_sampling_parameters(mock_parquet))
 
 
 def test_indexed_importance_selector_requires_mean_column(fp_test_dataset: Path, mock_csv: str) -> None:
