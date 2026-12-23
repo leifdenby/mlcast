@@ -99,6 +99,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- (DMI only, pending upstream) `mlcast build-sampling-index` clips reflectivity at 60 dBZ
+  (`ReflectivityScaling.dbz_ceiling`, as for the model's input) before every statistic, so non-physical echoes
+  (95 dBZ is about 32,000 mm/h) no longer make near-dry windows look like heavy rain. The index metadata (schema
+  version 4) records it as `dbz_ceiling`; an index before v4 is not clipped. @leifdenby
 - (DMI only, pending upstream) `mlcast build-sampling-index` computes `sum`, `mean` and `frac_wet` in rain
   rate (mm/h) by default for reflectivity data: each chunk is converted with `ReflectivityScaling`
   (Marshall-Palmer a=200, b=1.6, <= 0 dBZ -> 0 mm/h) first, on CPU and GPU, so no rain is 0 and

@@ -17,6 +17,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 import xarray as xr
+import zarr
 
 from mlcast.data.normalization import ReflectivityScaling
 from mlcast.data.source_data.sampling import ImportanceSelector
@@ -129,7 +130,7 @@ def test_reflectivity_stats_default_to_rain_rate(fp_dbz_zarr: Path, tmp_path: Pa
 
     params = read_sampling_parameters(str(out))
     scaling = ReflectivityScaling()
-    assert params.schema_version == SCHEMA_VERSION == 3
+    assert params.schema_version == SCHEMA_VERSION == 4
     assert params.stat_units == "mm/h"
     assert (params.zr_a, params.zr_b, params.zr_dbz_floor) == (scaling.a, scaling.b, scaling.dbz_floor)
     assert params.wet_threshold == pytest.approx(0.1)
@@ -208,6 +209,7 @@ def test_rain_rate_data_is_taken_as_is_in_mmh(tmp_path: Path, extra: tuple[str, 
     assert params.stat_units == "mm/h"
     assert params.wet_threshold == pytest.approx(0.1)
     assert params.zr_a is None and params.zr_b is None and params.zr_dbz_floor is None
+    assert params.dbz_ceiling is None
     index = pq.read_table(out).to_pandas()
     assert len(index) > 0
     np.testing.assert_allclose(index["mean"], 2.0)
@@ -252,6 +254,29 @@ def test_rain_rate_mean_separates_shower_from_near_dry() -> None:
     rain_at_40 = ReflectivityScaling().reflectivity_to_rainfall_rate(np.array([40.0], dtype=np.float32))[0]
     assert mmh["mean"][1] == 0.0
     assert mmh["mean"][0] == pytest.approx(rain_at_40 * (shower.size // 10) / shower.size, rel=1e-5)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("stat_units,wet_threshold", [("mm/h", 0.1), ("dBZ", 7.0)])
+def test_reflectivity_is_clipped_at_the_ceiling(
+    fp_dbz_zarr: Path, tmp_path: Path, stat_units: str, wet_threshold: float, device: str
+) -> None:
+    """Non-physical 95 dBZ pixels count as 60 dBZ in every statistic; the ceiling is in the metadata."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("no CUDA GPU available")
+    raw = _synthetic_dbz()
+    raw[:, 4:6, 4:6] = 95.0  # in the no-echo corner
+    zarr.open(str(fp_dbz_zarr), mode="r+")["dbz"][:] = raw
+    out = tmp_path / "index.parquet"
+    assert _build(fp_dbz_zarr, out, "--device", device, "--stat-units", stat_units) == 0
+    assert read_sampling_parameters(str(out)).dbz_ceiling == 60.0
+
+    index = pq.read_table(out).to_pandas()
+    clipped = np.where(raw > 60.0, np.float32(60.0), raw)
+    rain_rate = ReflectivityScaling().reflectivity_to_rainfall_rate(clipped.copy())
+    _assert_stats_match(index, rain_rate if stat_units == "mm/h" else clipped, wet_threshold)
+    expected = _expected_saturated_mean(rain_rate, index, 1.0)
+    np.testing.assert_allclose(index["mean_saturated_rr_1"], expected, rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA GPU available")

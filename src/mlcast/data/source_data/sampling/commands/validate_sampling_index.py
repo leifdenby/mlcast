@@ -49,6 +49,9 @@ def _summary_grid(path: str) -> Table:
     )
     if meta.data_kind == "reflectivity" and meta.stat_units == "mm/h":
         grid.add_row("Z-R", f"📐  Z = {meta.zr_a:g} R^{meta.zr_b:g}, <= {meta.zr_dbz_floor:g} dBZ -> 0 mm/h")
+    if meta.data_kind == "reflectivity":
+        ceiling = "not clipped" if meta.dbz_ceiling is None else f"clipped at {meta.dbz_ceiling:g} dBZ"
+        grid.add_row("Ceiling", f"✂️  {ceiling}")
     grid.add_row("Rows", f"🔢  {pq.read_metadata(path).num_rows:,}")
     grid.add_row("Schema", f"📐  v{meta.schema_version}")
     return grid

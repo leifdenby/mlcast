@@ -327,6 +327,9 @@ metadata (the contract in
 [`sampling_index_spec`](src/mlcast/data/source_data/sampling/sampling_index_spec.py)),
 so downstream commands never have to parse the filename.
 
+Reflectivity data is clipped at 60 dBZ before any statistic, as the model's
+input is.
+
 ```bash
 # A year of radar → 24-frame 256×256 datacubes, stride 3×16×16
 mlcast build-sampling-index /data/radar.zarr \
