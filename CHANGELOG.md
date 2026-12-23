@@ -96,6 +96,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - (DMI only, pending upstream) `SourceDataIndexedDataset` loads the selector's column from the sampling index
   (`CandidateSelector.columns`), not only `mean`, so an `ImportanceSelector` on another column (e.g.
   `mean_saturated_rr_1`) works in training. @leifdenby
+- (DMI only) `examples/scripts/verify_mmh.py` verifies a checkpoint of a reflectivity run in mm/h on its test
+  split, on top of mlcast-verification-tools' `--crops` pipeline: Marshall-Palmer conversion with values below
+  0.04 mm/h set to 0, an always-dry reference next to persistence, CRPS/MAE on wet pixels (obs >= 0.1 and
+  >= 1 mm/h), and per lead time the forecast and observed wet fractions and the mean forecast on observed-dry
+  pixels. Its frame alignment (lead k against the frame at t0 + k, persistence = frame at t0) is checked.
+  @leifdenby
 
 ### Changed
 
