@@ -102,6 +102,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   >= 1 mm/h), and per lead time the forecast and observed wet fractions and the mean forecast on observed-dry
   pixels. Its frame alignment (lead k against the frame at t0 + k, persistence = frame at t0) is checked.
   @leifdenby
+- (DMI only) `examples/scripts/analyse_mmh.py` turns one or more `verify_mmh.py` result directories into CRPS
+  and MAE tables per lead time, bootstrap verdicts against persistence and always-dry, wet-fraction and
+  dry-pixel tables, and figures; it refuses runs that were not scored on the same cases. @leifdenby
 
 ### Changed
 
