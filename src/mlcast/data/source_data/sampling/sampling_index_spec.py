@@ -38,7 +38,7 @@ from pydantic import (
 # v3 added `wet_fraction_thresholds` and `saturated_rr_scale`, which name the
 # optional `frac_wet_<threshold>` and `mean_saturated_rr_<scale>` columns; an
 # index before v3 has neither.
-# v4 added `dbz_ceiling`; the statistics of an index before v4 are not clipped.
+# v4 added `zr_dbz_ceiling`; the statistics of an index before v4 are not clipped.
 SCHEMA_VERSION = 4
 # On-disk key of the sampling parameters in the parquet schema metadata. The
 # value predates the "sampling index" naming and is kept so that indexes built
@@ -127,7 +127,7 @@ class SamplingParameters(BaseModel):
     zr_dbz_floor: float | None = None
     # Reflectivity above this was clipped to it before every statistic, in either
     # `stat_units`; None if nothing was clipped (rain-rate data, or an index before v4).
-    dbz_ceiling: float | None = None
+    zr_dbz_ceiling: float | None = None
     # Wet fraction per rain-rate threshold: one `frac_wet_<threshold>` column per
     # entry, the share of the window's pixels with a rain rate at or above the
     # threshold (mm/h; for reflectivity data via the Z-R constants above).
@@ -177,8 +177,8 @@ class SamplingParameters(BaseModel):
             raise ValueError(f"rain-rate data has statistics in mm/h, not {self.stat_units!r}")
         if self.data_kind == "rainrate" and zr != (None, None, None):
             raise ValueError("the Z-R constants zr_a, zr_b, zr_dbz_floor are only for reflectivity data")
-        if self.data_kind == "rainrate" and self.dbz_ceiling is not None:
-            raise ValueError("dbz_ceiling is only for reflectivity data")
+        if self.data_kind == "rainrate" and self.zr_dbz_ceiling is not None:
+            raise ValueError("zr_dbz_ceiling is only for reflectivity data")
         rain_rate_columns = bool(self.wet_fraction_thresholds) or self.saturated_rr_scale is not None
         if rain_rate_columns and self.data_kind == "reflectivity" and None in zr:
             raise ValueError(

@@ -140,7 +140,7 @@ def test_metadata_rain_rate_stats_roundtrip_with_zr_constants() -> None:
         {"data_kind": "reflectivity", "stat_units": "mm/h", "zr_a": 200.0, "zr_b": 1.6},
         # rain-rate data is never converted
         {"data_kind": "rainrate", "stat_units": "mm/h", "zr_a": 200.0, "zr_b": 1.6, "zr_dbz_floor": 0.0},
-        {"data_kind": "rainrate", "stat_units": "mm/h", "dbz_ceiling": 60.0},
+        {"data_kind": "rainrate", "stat_units": "mm/h", "zr_dbz_ceiling": 60.0},
         {"data_kind": "rainrate", "stat_units": "dBZ"},
         {"stat_units": "native"},
         {"data_kind": "reflectivity", "stat_units": "mm/h", "zr_a": -1.0, "zr_b": 1.6, "zr_dbz_floor": 0.0},

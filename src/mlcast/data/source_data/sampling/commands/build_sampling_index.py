@@ -800,7 +800,7 @@ def run(args: argparse.Namespace) -> int:
         zr_a=record_zr.a if record_zr is not None else None,
         zr_b=record_zr.b if record_zr is not None else None,
         zr_dbz_floor=record_zr.dbz_floor if record_zr is not None else None,
-        dbz_ceiling=dbz_ceiling,
+        zr_dbz_ceiling=dbz_ceiling,
         wet_fraction_thresholds=thresholds,
         saturated_rr_scale=args.saturated_rr_scale,
     )
@@ -823,7 +823,8 @@ def run(args: argparse.Namespace) -> int:
     cfg.add_row("Filters", f"🔍  max_nan={max_nan:,}   wet > {wet_threshold:g} {stat_units}")
     cfg.add_row("Data kind", f"💧  {data_kind}   statistics in {stat_units}")
     if dbz_ceiling is not None:
-        cfg.add_row("Ceiling", f"✂️  clipped at {dbz_ceiling:g} dBZ")
+        ceiling_mmh = ReflectivityScaling().reflectivity_to_rainfall_rate(np.array([dbz_ceiling]))[0]
+        cfg.add_row("Ceiling", f"✂️  clipped at {dbz_ceiling:g} dBZ ({ceiling_mmh:.0f} mm/h)")
     if thresholds:
         cfg.add_row("Wet fraction", f"🌧️  at or above {', '.join(f'{x:g}' for x in thresholds)} mm/h")
     if rain_rate_columns.saturated_column is not None:

@@ -28,6 +28,8 @@ from mlcast.data.source_data.sampling.commands.build_sampling_index import (
     add_arguments,
     run,
 )
+from mlcast.data.source_data.sampling.commands.validate_sampling_index import _summary_grid
+from mlcast.data.source_data.sampling.console import console
 from mlcast.data.source_data.sampling.sampling_index_spec import (
     SAMPLING_INDEX_COLUMNS,
     SCHEMA_VERSION,
@@ -209,7 +211,7 @@ def test_rain_rate_data_is_taken_as_is_in_mmh(tmp_path: Path, extra: tuple[str, 
     assert params.stat_units == "mm/h"
     assert params.wet_threshold == pytest.approx(0.1)
     assert params.zr_a is None and params.zr_b is None and params.zr_dbz_floor is None
-    assert params.dbz_ceiling is None
+    assert params.zr_dbz_ceiling is None
     index = pq.read_table(out).to_pandas()
     assert len(index) > 0
     np.testing.assert_allclose(index["mean"], 2.0)
@@ -269,7 +271,10 @@ def test_reflectivity_is_clipped_at_the_ceiling(
     zarr.open(str(fp_dbz_zarr), mode="r+")["dbz"][:] = raw
     out = tmp_path / "index.parquet"
     assert _build(fp_dbz_zarr, out, "--device", device, "--stat-units", stat_units) == 0
-    assert read_sampling_parameters(str(out)).dbz_ceiling == 60.0
+    assert read_sampling_parameters(str(out)).zr_dbz_ceiling == 60.0
+    with console.capture() as capture:
+        console.print(_summary_grid(str(out)))
+    assert "clipped at 60 dBZ (205 mm/h)" in capture.get()
 
     index = pq.read_table(out).to_pandas()
     clipped = np.where(raw > 60.0, np.float32(60.0), raw)
