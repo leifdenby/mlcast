@@ -204,6 +204,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Register `equivalent_reflectivity_factor` (radar reflectivity in dBZ) in the normalization registries, so
   training on it no longer fails with a `KeyError`, and drop the non-CF `radar_reflectivity` name from the
   sampler. [#24](https://github.com/mlcast-community/mlcast/pull/24) @leifdenby
+- (pending upstream) The `config-diagram` pre-commit check compares the config graph's DOT source with the new
+  committed `docs/config_diagram.dot` instead of comparing rendered SVG bytes, so its result no longer depends on
+  the Graphviz version (it doesn't run `dot` at all). `docs/config_diagram.svg` is still regenerated from the DOT
+  source by `docs/generate_base_experiment_config_diagram.py`, but is not checked.
 
 ## v0.1.0 - 2026-06-01
 
