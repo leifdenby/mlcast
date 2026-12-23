@@ -96,6 +96,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - (DMI only, pending upstream) `SourceDataIndexedDataset` loads the selector's column from the sampling index
   (`CandidateSelector.columns`), not only `mean`, so an `ImportanceSelector` on another column (e.g.
   `mean_saturated_rr_1`) works in training. @leifdenby
+- (DMI only) `examples/scripts/verify_mmh.py` verifies a checkpoint of a reflectivity run in mm/h on its test
+  split, on top of mlcast-verification-tools' `--crops` pipeline: Marshall-Palmer conversion with values below
+  0.04 mm/h set to 0, an always-dry reference next to persistence, CRPS/MAE on wet pixels (obs >= 0.1 and
+  >= 1 mm/h), and per lead time the forecast and observed wet fractions and the mean forecast on observed-dry
+  pixels. Its frame alignment (lead k against the frame at t0 + k, persistence = frame at t0) is checked.
+  @leifdenby
+- (DMI only) `examples/scripts/analyse_mmh.py` turns one or more `verify_mmh.py` result directories into CRPS
+  and MAE tables per lead time, bootstrap verdicts against persistence and always-dry, wet-fraction and
+  dry-pixel tables, and figures; it refuses runs that were not scored on the same cases. @leifdenby
 
 ### Changed
 
@@ -208,6 +217,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Register `equivalent_reflectivity_factor` (radar reflectivity in dBZ) in the normalization registries, so
   training on it no longer fails with a `KeyError`, and drop the non-CF `radar_reflectivity` name from the
   sampler. [#24](https://github.com/mlcast-community/mlcast/pull/24) @leifdenby
+- (DMI only) `uv.lock` pins `mlcast-verification-tools` at 681add2 (was 42931c9), the version with `--crops`,
+  bf16 and the persistence baseline that `examples/scripts/verify_mmh.py` uses; mlcast itself doesn't import it.
+  @leifdenby
 
 ## v0.1.0 - 2026-06-01
 
