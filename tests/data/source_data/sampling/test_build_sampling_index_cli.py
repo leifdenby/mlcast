@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from threading import Thread
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -18,9 +19,11 @@ import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 import xarray as xr
+from numpy._core import multiarray as _np_multiarray
 
 from mlcast.data.source_data.sampling.commands.build_sampling_index import (
     DEFAULT_OUTPUT_FILENAME_TEMPLATE,
+    _numpy_hugepages_disabled,
     add_arguments,
     run,
 )
@@ -168,3 +171,20 @@ def test_all_windows_filtered_out_fails(tmp_path: Path) -> None:
     assert code == 1
     assert out.exists()
     assert pq.read_metadata(out).num_rows == 0
+
+
+def test_numpy_hugepages_disabled_restores_setting() -> None:
+    """Inside the block numpy allocates without MADV_HUGEPAGE, for every thread
+    (the setting is process-global); on exit, even by an exception, the
+    previous value comes back."""
+    before = _np_multiarray._get_madvise_hugepage()
+    seen_in_thread: list[bool] = []
+    with pytest.raises(RuntimeError, match="boom"):
+        with _numpy_hugepages_disabled():
+            assert _np_multiarray._get_madvise_hugepage() is False
+            t = Thread(target=lambda: seen_in_thread.append(_np_multiarray._get_madvise_hugepage()))
+            t.start()
+            t.join()
+            raise RuntimeError("boom")
+    assert seen_in_thread == [False]
+    assert _np_multiarray._get_madvise_hugepage() is before

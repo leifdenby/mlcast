@@ -86,3 +86,36 @@ def validate_config(cfg: fdl.Config) -> None:
             f"Contract 4 violated: dataset_factory.return_mask ({dataset_factory.return_mask}) "
             f"must match pl_module.masked_loss ({pl_module.masked_loss})."
         )
+
+    # Contract 5: a strided val/test set (StridedSelector as eval_selector) must be scored
+    # whole. The windows are sorted by time, so `limit_val_batches`/`limit_test_batches`
+    # cutting it short scores only the start of the split's period, which is what the
+    # strided set is there to avoid.
+    for split in ("val", "test"):
+        _check_strided_eval_is_not_truncated(cfg, split)
+
+
+def _check_strided_eval_is_not_truncated(cfg: fdl.Config, split: str) -> None:
+    """Raise if ``trainer.limit_{split}_batches`` would score only part of a ``StridedSelector`` set.
+
+    Parameters
+    ----------
+    cfg : fdl.Config
+        Experiment config.
+    split : {"val", "test"}
+        Split whose ``limit_{split}_batches`` is checked against ``data.eval_selector``.
+    """
+    n_windows = getattr(getattr(cfg.data, "eval_selector", None), "n_windows", None)
+    if n_windows is None:
+        return
+    limit_name = f"limit_{split}_batches"
+    limit = getattr(cfg.trainer, limit_name, None)
+    if limit is None or (isinstance(limit, float) and limit >= 1.0):
+        return
+    batch_size = getattr(cfg.data, "batch_size", 1)
+    if isinstance(limit, float) or limit * batch_size < n_windows:
+        raise ValueError(
+            f"Contract 5 violated: trainer.{limit_name}={limit} (batch size {batch_size}) scores only part "
+            f"of the {n_windows}-window strided {split} set (data.eval_selector), i.e. only the start of the "
+            f"{split} period. Leave {limit_name} unset to score all of it."
+        )

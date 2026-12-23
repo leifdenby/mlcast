@@ -22,6 +22,8 @@ from __future__ import annotations
 import argparse
 import os
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import partial
 from multiprocessing import Pool
 from queue import Queue
@@ -36,6 +38,11 @@ import pyarrow.parquet as pq
 import xarray as xr
 import zarr
 from loguru import logger
+
+# numpy's switch for madvise(MADV_HUGEPAGE) on large allocations lives in this private
+# module (numpy >= 2; the public `numpy.core` alias is deprecated). It is the documented way
+# to turn the behaviour off at runtime; see `_numpy_hugepages_disabled`.
+from numpy._core import multiarray as _np_multiarray
 from rich.panel import Panel
 from rich.progress import (
     BarColumn,
@@ -428,6 +435,40 @@ def _resolve_device(requested: str) -> tuple[str, str]:
     return "cpu", "cpu (bottleneck)"
 
 
+@contextmanager
+def _numpy_hugepages_disabled() -> Iterator[None]:
+    """Allocate numpy arrays without ``madvise(MADV_HUGEPAGE)`` inside the block.
+
+    On Linux, numpy advises the kernel to back every allocation of 4 MB or more
+    with transparent huge pages (2 MB). With THP ``defrag`` set to ``madvise``
+    (Ubuntu's default), a page fault on such memory makes the faulting thread
+    compact memory directly when no free 2 MB block is at hand. On a host whose
+    RAM is mostly page cache (superjuice: 1.5 TB, about 1.3 TB cached after
+    reading the radar Zarr over NFS), that compaction mostly fails, and each
+    2 MB fault can then cost about 0.2 s of system time.
+
+    The GPU path suffers most. zarr 3 copies every decoded chunk into the
+    output array on its single event-loop thread (``zarr_io``), so all reader
+    threads wait on that one thread. That thread first-touches a fresh
+    1.3 GB array per time chunk, and when it runs on a fragmented NUMA node the
+    whole build stalls: no reads, one thread in R state, system time growing by
+    1 s per second. With ordinary 4 kB pages the same copy takes about 0.6 s
+    per chunk and never compacts.
+
+    The setting is process-global (not per thread), so it also covers the
+    reader and zarr threads. The previous value is restored on exit.
+
+    Yields
+    ------
+    None
+    """
+    previous = _np_multiarray._set_madvise_hugepage(False)
+    try:
+        yield
+    finally:
+        _np_multiarray._set_madvise_hugepage(previous)
+
+
 def _prefetched(read_fn, items, lookahead: int, n_workers: int):
     """Yield ``read_fn(item)`` results in submission order, keeping up to
     `lookahead` reads in flight across `n_workers` threads.
@@ -720,7 +761,9 @@ def run(args: argparse.Namespace) -> int:
                 s0, e0 = int(tp[0]), int(tp[1])
                 return (s0, e0), _read_chunk(data, s0 + t_start_idx, e0 + t_start_idx, scaling)
 
-            with progress:
+            # Without huge-page advice: on superjuice the zarr_io thread otherwise
+            # stalls for minutes compacting memory (see _numpy_hugepages_disabled).
+            with _numpy_hugepages_disabled(), progress:
                 task = progress.add_task("🔍 Scanning time chunks (GPU)", total=len(t_starts))
                 for time_range, chunk_np in _prefetched(
                     _read_gpu_chunk, t_pairs, lookahead=n_workers + 2, n_workers=max(1, n_workers)
