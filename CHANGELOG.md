@@ -74,6 +74,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ("trainlike") subset, next to persistence and always-dry reference forecasts. `--check bins` scores
   checkpoints per rain-intensity bin of the index `mean` (equal windows per bin) and writes a CSV for
   loss-against-step curves per bin. @leifdenby
+- (DMI only, pending upstream) Sampling-index metadata schema version 3: `wet_fraction_thresholds` (mm/h) and
+  `saturated_rr_scale` (mm/h) record the optional `frac_wet_<threshold>` and `mean_saturated_rr_<scale>`
+  columns (numbers spelled without dots, e.g. `frac_wet_0p1`); `validate-sampling-index` checks they are present
+  and in [0, 1]. An index before v3 has neither. @leifdenby
+- (DMI only, pending upstream) `mlcast build-sampling-index` writes the wet fraction per rain-rate threshold:
+  for each threshold of `--wet-fraction-thresholds` (mm/h, default 0.1 0.3 1 3 10 30), a column
+  `frac_wet_<threshold>` with the share of the window's pixels at or above it, in the same pass as `frac_wet`
+  (CPU and GPU). For reflectivity with `--stat-units dBZ` the thresholds are compared in dBZ via the Z-R
+  relation. `frac_wet` is unchanged (`> wet_threshold`; on DMI data it equals `frac_wet_0p1`). @leifdenby
+- (DMI only, pending upstream) `mlcast build-sampling-index` writes IRENE's sampling statistic: a column
+  `mean_saturated_rr_<s>` with the window mean, over its valid pixels and frames, of `1 - exp(-RR / s)`, RR in
+  mm/h (via the Z-R relation for reflectivity), as IRENE's released sampler computes it. `--saturated-rr-scale`
+  sets `s` (default 1 mm/h, `none` for no column); it is recorded in the index metadata. The column is clipped
+  to [0, 1] against the prefix-sum round-off (about 1e-8). @leifdenby
+- (DMI only, pending upstream) `ImportanceSelector(saturate=False)` weights on its column as it is
+  (`q_min + mean_weight * s`) instead of `1 - exp(-s / scale)`; the default is unchanged.
+  `ImportanceSelector(column="mean_saturated_rr_1", saturate=False, q_min=1e-4, mean_weight=0.1)` gives the
+  weights of IRENE's released sampler; it keeps about 10x more windows than IRENE's, because it divides by the
+  largest weight where IRENE caps at 1. @leifdenby
+- (DMI only, pending upstream) `SourceDataIndexedDataset` loads the selector's column from the sampling index
+  (`CandidateSelector.columns`), not only `mean`, so an `ImportanceSelector` on another column (e.g.
+  `mean_saturated_rr_1`) works in training. @leifdenby
 
 ### Changed
 

@@ -2,8 +2,11 @@
 
 Scans a Zarr dataset for valid datacube candidates and computes, for each
 one, `nan_count`, `sum`, `mean`, and `frac_wet`, each in O(1) per window
-amortized via a prefix-sum (cumsum) trick. The statistics are by default
-taken in rain rate (mm/h): reflectivity data is converted chunk by chunk
+amortized via a prefix-sum (cumsum) trick, and in the same pass the wet
+fraction per rain-rate threshold (`frac_wet_<threshold>`, the share of pixels
+at or above each threshold in mm/h) and IRENE's sampling statistic
+(`mean_saturated_rr_<s>`, the window mean of 1 - exp(-RR / s)). The statistics
+are by default taken in rain rate (mm/h): reflectivity data is converted chunk by chunk
 with `ReflectivityScaling` (Marshall-Palmer, <= dbz_floor -> 0 mm/h) first,
 so no rain is 0 and `mean` rises with rain from zero; `--stat-units dBZ`
 keeps its statistics in dBZ. The survivors (those passing
@@ -59,8 +62,14 @@ from rich.table import Table
 from mlcast.data.normalization import ReflectivityScaling
 
 from ..console import console
-from ..sampling_index_spec import SAMPLING_INDEX_COLUMNS, SamplingParameters, build_schema
-from ..units import default_wet_threshold, detect_data_kind, is_mm_per_hour
+from ..sampling_index_spec import SamplingParameters, build_schema
+from ..units import (
+    DEFAULT_WET_FRACTION_THRESHOLDS,
+    default_wet_threshold,
+    detect_data_kind,
+    is_mm_per_hour,
+)
+from ._rain_rate_columns import RainRateColumns
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -109,6 +118,28 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "If omitted: 0.1 for mm/h, 7 for dBZ.",
     )
     parser.add_argument(
+        "--wet-fraction-thresholds",
+        type=float,
+        nargs="*",
+        default=None,
+        metavar="MM_PER_H",
+        help="Wet fraction per rain-rate threshold: for each threshold (mm/h), a column "
+        "frac_wet_<threshold> (e.g. frac_wet_0p1) with the share of the window's pixels at or above it. "
+        "For reflectivity the thresholds are rain rates via the Z-R relation, whatever --stat-units. "
+        f"If omitted: {' '.join(f'{x:g}' for x in DEFAULT_WET_FRACTION_THRESHOLDS)}. "
+        "Pass the flag without values for no such columns.",
+    )
+    parser.add_argument(
+        "--saturated-rr-scale",
+        type=_optional_positive_float,
+        default=1.0,
+        metavar="MM_PER_H",
+        help="IRENE's sampling statistic: a column mean_saturated_rr_<scale> (e.g. mean_saturated_rr_1) with the "
+        "window mean of 1 - exp(-RR / scale) over its valid pixels, RR in mm/h (via the Z-R relation for "
+        "reflectivity). Weight on it with ImportanceSelector(column=..., saturate=False). Default 1 mm/h; "
+        "'none' for no such column.",
+    )
+    parser.add_argument(
         "--stat-units",
         choices=["mm/h", "dBZ"],
         default="mm/h",
@@ -146,6 +177,16 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--data-var", type=str, default="RR", help="Name of the zarr data variable.")
     parser.add_argument("--time-var", type=str, default="time", help="Name of the zarr time variable.")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite output file if it exists.")
+
+
+def _optional_positive_float(value: str) -> float | None:
+    """argparse type: a positive float, or ``None`` for 'none'."""
+    if value.strip().lower() == "none":
+        return None
+    x = float(value)
+    if x <= 0:
+        raise argparse.ArgumentTypeError(f"must be positive or 'none', got {value}")
+    return x
 
 
 def _dim_cumsum_window(
@@ -274,12 +315,17 @@ def _process_chunk(
     steps: tuple[int, int, int],
     valid_start_mask: NDArray[np.bool_],
     scaling: ReflectivityScaling | None = None,
+    rain_rate_columns: RainRateColumns | None = None,
 ) -> dict[str, NDArray]:
     """Compute the windowed stats for one time chunk's candidate datacubes.
 
     Returns the survivors — windows passing the `max_nan`, stride, and
     time-continuity filters — with their `nan_count`, `sum`, `mean`, and
-    `frac_wet`, as a dict of numpy arrays matching `SAMPLING_INDEX_SCHEMA`.
+    `frac_wet`, as a dict of numpy arrays matching `SAMPLING_INDEX_SCHEMA`,
+    plus the optional `rain_rate_columns`: the wet fraction per rain-rate
+    threshold, each one more windowed count like `frac_wet`'s, and the
+    saturated rain-rate mean, a windowed sum like `sum`'s divided by the
+    window's valid pixel count like `mean`.
 
     The three reductions (nan_count, sum, wet_count) are each computed with
     `_strided_window` and freed before the next, keeping peak memory near a
@@ -326,14 +372,40 @@ def _process_chunk(
     # `chunk` is now zero where it was NaN, so `> wet_threshold` is equivalent
     # to (value > threshold AND not NaN).
     wet_mask = chunk > wet_threshold
-    del chunk, nan_mask
     wet_count = _strided_window(wet_mask, deltas, dim_lengths, off_t, steps, keep_t)[surv_t, surv_y, surv_x]
+    del wet_mask
+
+    # --- Pass D (optional): wet fraction per rain-rate threshold ------------------
+    # Same windowed count as pass C, with `>=` on the threshold in the chunk's
+    # units; NaN pixels (zero-filled above) are excluded explicitly, since 0 can
+    # pass a test in dBZ.
+    extra: dict[str, NDArray] = {}
+    for test in rain_rate_columns.threshold_tests if rain_rate_columns is not None else ():
+        above = chunk > test.threshold if test.strict else chunk >= test.threshold
+        above &= ~nan_mask
+        count = _strided_window(above, deltas, dim_lengths, off_t, steps, keep_t)[surv_t, surv_y, surv_x]
+        extra[test.column] = count.astype(np.float32) / total_px
+        del above
+
+    # --- Pass E (optional): mean of the per-pixel saturated rain rate -------------
+    sat_column = rain_rate_columns.saturated_column if rain_rate_columns is not None else None
+    if sat_column is not None:
+        sat = rain_rate_columns.saturated(chunk, nan_mask)
+        sat_sum = _strided_window(sat, deltas, dim_lengths, off_t, steps, keep_t)[surv_t, surv_y, surv_x]
+        del sat
+    del chunk, nan_mask
 
     # Derived stats.
     valid_count = total_px - nan_count
     with np.errstate(invalid="ignore", divide="ignore"):
         mean_vals = np.where(valid_count > 0, sum_vals / valid_count, np.nan).astype(np.float32)
     frac_wet = wet_count.astype(np.float32) / total_px
+    if sat_column is not None:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            # The prefix-sum differences leave float32 round-off (about -1e-8 on dry windows that
+            # follow rain); the statistic is a mean of values in [0, 1], so clip to that range.
+            sat_mean = np.clip(sat_sum / np.maximum(valid_count, 1), 0.0, 1.0)
+            extra[sat_column] = np.where(valid_count > 0, sat_mean, np.nan).astype(np.float32)
 
     return {
         "t": idx_t_abs,
@@ -343,6 +415,7 @@ def _process_chunk(
         "sum": sum_vals.astype(np.float32),
         "mean": mean_vals,
         "frac_wet": frac_wet,
+        **extra,
     }
 
 
@@ -370,9 +443,8 @@ def _open_parquet_writer(filename: str, schema: pa.Schema) -> pq.ParquetWriter:
         use_dictionary=["x", "y", "nan_count"],
         column_encoding={
             "t": "DELTA_BINARY_PACKED",
-            "sum": "BYTE_STREAM_SPLIT",
-            "mean": "BYTE_STREAM_SPLIT",
-            "frac_wet": "BYTE_STREAM_SPLIT",
+            # float statistics, including the optional rain-rate columns
+            **{f.name: "BYTE_STREAM_SPLIT" for f in schema if pa.types.is_floating(f.type)},
         },
     )
 
@@ -398,10 +470,7 @@ def _parquet_writer(
         while (item := output_queue.get()) is not None:
             if item["t"].size == 0:
                 continue
-            batch = pa.record_batch(
-                [pa.array(item[c]) for c in SAMPLING_INDEX_COLUMNS],
-                schema=schema,
-            )
+            batch = pa.record_batch([pa.array(item[c]) for c in schema.names], schema=schema)
             writer.write_batch(batch)
             total_rows += batch.num_rows
         writer.close()
@@ -573,6 +642,32 @@ def run(args: argparse.Namespace) -> int:
     wet_threshold = args.wet_threshold if args.wet_threshold is not None else default_wet_threshold(stat_units)
     logger.info(f"Wet-pixel threshold: {wet_threshold} {stat_units}")
 
+    # Rain-rate columns: the thresholds are rain rates (mm/h) for every data kind.
+    # For reflectivity they need the Z-R relation, also when the statistics stay in
+    # dBZ (they are then compared in dBZ, see `_rain_rate_columns`).
+    thresholds = tuple(
+        DEFAULT_WET_FRACTION_THRESHOLDS if args.wet_fraction_thresholds is None else args.wet_fraction_thresholds
+    )
+    zr = ReflectivityScaling() if data_kind == "reflectivity" else None
+    try:
+        rain_rate_columns = RainRateColumns(
+            wet_fraction_thresholds=thresholds,
+            saturated_rr_scale=args.saturated_rr_scale,
+            dbz_zr=zr if scaling is None else None,
+        )
+    except ValueError as e:
+        logger.error(str(e))
+        return 1
+    if thresholds:
+        logger.info(f"Wet fraction per rain-rate threshold (mm/h): {', '.join(f'{x:g}' for x in thresholds)}")
+    if rain_rate_columns.saturated_column is not None:
+        logger.info(
+            f"IRENE's sampling statistic: {rain_rate_columns.saturated_column} = window mean of "
+            f"1 - exp(-RR / {args.saturated_rr_scale:g} mm/h)"
+        )
+    # The Z-R constants define the mm/h statistics and the rain-rate columns.
+    record_zr = zr if (scaling is not None or rain_rate_columns.columns) else None
+
     start_date = pd.to_datetime(args.start_date) if args.start_date else time_array_full[0]
     end_date = pd.to_datetime(args.end_date) if args.end_date else time_array_full[-1]
 
@@ -690,9 +785,11 @@ def run(args: argparse.Namespace) -> int:
         data_kind=data_kind,
         units=var_attrs.get("units"),
         stat_units=stat_units,
-        zr_a=scaling.a if scaling is not None else None,
-        zr_b=scaling.b if scaling is not None else None,
-        zr_dbz_floor=scaling.dbz_floor if scaling is not None else None,
+        zr_a=record_zr.a if record_zr is not None else None,
+        zr_b=record_zr.b if record_zr is not None else None,
+        zr_dbz_floor=record_zr.dbz_floor if record_zr is not None else None,
+        wet_fraction_thresholds=thresholds,
+        saturated_rr_scale=args.saturated_rr_scale,
     )
     schema = build_schema(metadata)
 
@@ -712,6 +809,10 @@ def run(args: argparse.Namespace) -> int:
     cfg.add_row("Valid starts", f"✅  {len(valid_starts_gap):,} gap-free")
     cfg.add_row("Filters", f"🔍  max_nan={max_nan:,}   wet > {wet_threshold:g} {stat_units}")
     cfg.add_row("Data kind", f"💧  {data_kind}   statistics in {stat_units}")
+    if thresholds:
+        cfg.add_row("Wet fraction", f"🌧️  at or above {', '.join(f'{x:g}' for x in thresholds)} mm/h")
+    if rain_rate_columns.saturated_column is not None:
+        cfg.add_row("Saturated", f"🌧️  {rain_rate_columns.saturated_column}: mean of 1 - exp(-RR / s)")
     cfg.add_row("Device", f"⚡  {device_label}")
     if device == "cuda":
         cfg.add_row("Readers", f"🧵  {n_workers} threads")
@@ -781,6 +882,7 @@ def run(args: argparse.Namespace) -> int:
                         steps,
                         valid_start_mask,
                         dev,
+                        rain_rate_columns,
                     )
                     _emit(hits)
                     progress.advance(task)
@@ -795,6 +897,7 @@ def run(args: argparse.Namespace) -> int:
                 steps=steps,
                 valid_start_mask=valid_start_mask,
                 scaling=scaling,
+                rain_rate_columns=rain_rate_columns,
             )
             with progress:
                 task = progress.add_task("🔍 Scanning time chunks", total=len(t_starts))

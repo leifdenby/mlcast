@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -17,7 +18,9 @@ from mlcast.data.source_data.sampling.sampling_index_spec import (
     SamplingParameters,
     build_schema,
     read_sampling_parameters,
+    saturated_rr_column,
     validate_sampling_index,
+    wet_fraction_column,
 )
 
 
@@ -46,7 +49,7 @@ def _good_params(**overrides):
 
 def _write_parquet(path, metadata: SamplingParameters, rows: dict):
     schema = build_schema(metadata)
-    batch = pa.record_batch([pa.array(rows[c]) for c in SAMPLING_INDEX_SCHEMA.names], schema=schema)
+    batch = pa.record_batch([pa.array(rows[c]) for c in schema.names], schema=schema)
     with pq.ParquetWriter(path, schema, compression="zstd") as w:
         w.write_batch(batch)
 
@@ -147,6 +150,63 @@ def test_metadata_rejects_inconsistent_stat_units(override: dict) -> None:
         SamplingParameters.model_validate(_good_params(**override))
 
 
+def _reflectivity_params(**overrides) -> dict:
+    """Parameters of a DMI-like reflectivity index with mm/h statistics."""
+    params = dict(data_kind="reflectivity", units="dBZ", stat_units="mm/h", zr_a=200.0, zr_b=1.6, zr_dbz_floor=0.0)
+    params.update(overrides)
+    return _good_params(**params)
+
+
+def test_column_names_spell_numbers_without_dots() -> None:
+    assert [wet_fraction_column(x) for x in (0.1, 0.3, 1, 3.0, 10, 30)] == [
+        "frac_wet_0p1",
+        "frac_wet_0p3",
+        "frac_wet_1",
+        "frac_wet_3",
+        "frac_wet_10",
+        "frac_wet_30",
+    ]
+    assert saturated_rr_column(1.0) == "mean_saturated_rr_1"
+    assert saturated_rr_column(0.25) == "mean_saturated_rr_0p25"
+
+
+def test_metadata_rain_rate_columns_roundtrip_and_schema() -> None:
+    """Thresholds and saturation scale are recorded and name float32 columns after the canonical ones."""
+    meta = SamplingParameters.model_validate(
+        _reflectivity_params(wet_fraction_thresholds=[0.1, 1.0, 30.0], saturated_rr_scale=1.0)
+    )
+    assert meta.schema_version == SCHEMA_VERSION == 3
+    assert meta.wet_fraction_thresholds == (0.1, 1.0, 30.0)
+    assert meta.extra_columns == ("frac_wet_0p1", "frac_wet_1", "frac_wet_30", "mean_saturated_rr_1")
+    assert SamplingParameters.model_validate(meta.model_dump(mode="json")) == meta
+    schema = build_schema(meta)
+    assert schema.names == [*SAMPLING_INDEX_SCHEMA.names, *meta.extra_columns]
+    assert all(schema.field(c).type == pa.float32() for c in meta.extra_columns)
+
+
+def test_metadata_before_v3_has_no_rain_rate_columns() -> None:
+    """A v2 index (index-rainrate) has no thresholds and no saturation scale."""
+    meta = SamplingParameters.model_validate(_reflectivity_params(schema_version=2))
+    assert meta.wet_fraction_thresholds == () and meta.saturated_rr_scale is None
+    assert meta.extra_columns == ()
+    assert build_schema(meta).names == list(SAMPLING_INDEX_SCHEMA.names)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"wet_fraction_thresholds": [0.0]},
+        {"wet_fraction_thresholds": [0.1, 0.1]},
+        {"saturated_rr_scale": 0.0},
+        # statistics in dBZ: the rain-rate columns still need the Z-R constants
+        {"stat_units": "dBZ", "zr_a": None, "zr_b": None, "zr_dbz_floor": None, "saturated_rr_scale": 1.0},
+    ],
+)
+def test_metadata_rejects_bad_rain_rate_columns(override: dict) -> None:
+    with pytest.raises(ValidationError):
+        SamplingParameters.model_validate(_reflectivity_params(**override))
+
+
 # --- File validation ----------------------------------------------------------
 
 
@@ -233,3 +293,44 @@ def test_validate_corrupt_metadata_payload(tmp_path):
     report = validate_sampling_index(path)
     assert not report.ok
     assert any("metadata" in e for e in report.errors)
+
+
+def _rows_with_extra_columns(meta: SamplingParameters) -> dict:
+    rows = _good_rows(meta)
+    n = len(rows["t"])
+    for name in meta.extra_columns:
+        rows[name] = np.full(n, 0.2, dtype=np.float32)
+    return rows
+
+
+def test_validate_file_with_rain_rate_columns(tmp_path: Path) -> None:
+    meta = SamplingParameters.model_validate(
+        _reflectivity_params(wet_fraction_thresholds=[0.1, 1.0], saturated_rr_scale=1.0)
+    )
+    path = str(tmp_path / "stats.parquet")
+    _write_parquet(path, meta, _rows_with_extra_columns(meta))
+    report = validate_sampling_index(path)
+    assert report.ok, report.errors
+
+
+def test_validate_detects_bad_or_missing_rain_rate_columns(tmp_path: Path) -> None:
+    meta = SamplingParameters.model_validate(
+        _reflectivity_params(wet_fraction_thresholds=[0.1, 1.0], saturated_rr_scale=1.0)
+    )
+    rows = _rows_with_extra_columns(meta)
+    rows["mean_saturated_rr_1"][0] = 1.5
+    bad = str(tmp_path / "bad.parquet")
+    _write_parquet(bad, meta, rows)
+    report = validate_sampling_index(bad)
+    assert any("mean_saturated_rr_1" in e for e in report.errors)
+
+    # The metadata names a column the file lacks.
+    missing = str(tmp_path / "missing.parquet")
+    schema = pa.schema([build_schema(meta).field(c) for c in build_schema(meta).names[:-1]]).with_metadata(
+        build_schema(meta).metadata
+    )
+    rows = _rows_with_extra_columns(meta)
+    with pq.ParquetWriter(missing, schema) as w:
+        w.write_batch(pa.record_batch([pa.array(rows[c]) for c in schema.names], schema=schema))
+    report = validate_sampling_index(missing)
+    assert any("missing columns named in the metadata" in e for e in report.errors)

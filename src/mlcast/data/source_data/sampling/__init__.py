@@ -23,7 +23,9 @@ from .sampling_index_spec import (
     SamplingParameters,
     ValidationReport,
     read_sampling_parameters,
+    saturated_rr_column,
     validate_sampling_index,
+    wet_fraction_column,
 )
 from .selection import (
     SELECTOR_REGISTRY,
@@ -50,5 +52,7 @@ __all__ = [
     "get_selector",
     "read_sampling_parameters",
     "register_selector",
+    "saturated_rr_column",
     "validate_sampling_index",
+    "wet_fraction_column",
 ]
