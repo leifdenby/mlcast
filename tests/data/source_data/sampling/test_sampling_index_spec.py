@@ -140,6 +140,7 @@ def test_metadata_rain_rate_stats_roundtrip_with_zr_constants() -> None:
         {"data_kind": "reflectivity", "stat_units": "mm/h", "zr_a": 200.0, "zr_b": 1.6},
         # rain-rate data is never converted
         {"data_kind": "rainrate", "stat_units": "mm/h", "zr_a": 200.0, "zr_b": 1.6, "zr_dbz_floor": 0.0},
+        {"data_kind": "rainrate", "stat_units": "mm/h", "zr_dbz_ceiling": 60.0},
         {"data_kind": "rainrate", "stat_units": "dBZ"},
         {"stat_units": "native"},
         {"data_kind": "reflectivity", "stat_units": "mm/h", "zr_a": -1.0, "zr_b": 1.6, "zr_dbz_floor": 0.0},
@@ -175,7 +176,7 @@ def test_metadata_rain_rate_columns_roundtrip_and_schema() -> None:
     meta = SamplingParameters.model_validate(
         _reflectivity_params(wet_fraction_thresholds=[0.1, 1.0, 30.0], saturated_rr_scale=1.0)
     )
-    assert meta.schema_version == SCHEMA_VERSION == 3
+    assert meta.schema_version == SCHEMA_VERSION == 4
     assert meta.wet_fraction_thresholds == (0.1, 1.0, 30.0)
     assert meta.extra_columns == ("frac_wet_0p1", "frac_wet_1", "frac_wet_30", "mean_saturated_rr_1")
     assert SamplingParameters.model_validate(meta.model_dump(mode="json")) == meta

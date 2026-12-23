@@ -291,15 +291,21 @@ def _read_chunk(
     start: int,
     stop: int,
     scaling: ReflectivityScaling | None,
+    dbz_ceiling: float | None = None,
 ) -> NDArray[np.float32]:
     """Read frames ``[start, stop)`` as float32, converted to mm/h if `scaling` is given.
 
-    With a `scaling`, reflectivity (dBZ) becomes rain rate via
+    With a `dbz_ceiling`, reflectivity above it is first clipped to it, as
+    `ReflectivityScaling.normalize_reflectivity` does for the model's input:
+    non-physical echoes (95 dBZ is 32,000 mm/h) would otherwise dominate a
+    window's mean rain rate. With a `scaling`, reflectivity (dBZ) becomes rain rate via
     `ReflectivityScaling.reflectivity_to_rainfall_rate`: values at or below its
     ``dbz_floor`` (e.g. DMI's -32 dBZ "no echo") become exactly 0 mm/h, NaNs
     stay NaN. Shared by the CPU and the GPU path, so both see the same values.
     """
     chunk = np.asarray(data[start:stop, :, :]).astype(np.float32, copy=False)
+    if dbz_ceiling is not None:
+        chunk = np.minimum(chunk, np.float32(dbz_ceiling))  # NaNs stay NaN
     if scaling is not None:
         chunk = scaling.reflectivity_to_rainfall_rate(chunk)
     return chunk
@@ -316,6 +322,7 @@ def _process_chunk(
     valid_start_mask: NDArray[np.bool_],
     scaling: ReflectivityScaling | None = None,
     rain_rate_columns: RainRateColumns | None = None,
+    dbz_ceiling: float | None = None,
 ) -> dict[str, NDArray]:
     """Compute the windowed stats for one time chunk's candidate datacubes.
 
@@ -331,10 +338,11 @@ def _process_chunk(
     `_strided_window` and freed before the next, keeping peak memory near a
     single windowed array. `valid_start_mask` is a boolean lookup over the
     filtered time axis (True at gap-free window starts). With a `scaling`, the
-    chunk is converted from dBZ to mm/h before any statistic (see `_read_chunk`).
+    chunk is converted from dBZ to mm/h before any statistic, and with a
+    `dbz_ceiling` it is clipped there before that (see `_read_chunk`).
     """
     start_t, end_t = time_range
-    chunk = _read_chunk(data, start_t + t_start_idx, end_t + t_start_idx, scaling)
+    chunk = _read_chunk(data, start_t + t_start_idx, end_t + t_start_idx, scaling, dbz_ceiling)
     dim_lengths = chunk.shape
     # Data axes follow the MLCast source-data spec (§4.3): (time, y=height, x=width).
     Dt, dy, dx = deltas
@@ -638,6 +646,10 @@ def run(args: argparse.Namespace) -> int:
             f"Statistics in mm/h: Marshall-Palmer Z = {scaling.a:g} R^{scaling.b:g}, "
             f"<= {scaling.dbz_floor:g} dBZ -> 0 mm/h"
         )
+    # Reflectivity is clipped at the ceiling the model's input is clipped at, whatever the `stat_units`.
+    dbz_ceiling = ReflectivityScaling().dbz_ceiling if data_kind == "reflectivity" else None
+    if dbz_ceiling is not None:
+        logger.info(f"Reflectivity above {dbz_ceiling:g} dBZ is clipped to {dbz_ceiling:g} dBZ")
 
     wet_threshold = args.wet_threshold if args.wet_threshold is not None else default_wet_threshold(stat_units)
     logger.info(f"Wet-pixel threshold: {wet_threshold} {stat_units}")
@@ -788,6 +800,7 @@ def run(args: argparse.Namespace) -> int:
         zr_a=record_zr.a if record_zr is not None else None,
         zr_b=record_zr.b if record_zr is not None else None,
         zr_dbz_floor=record_zr.dbz_floor if record_zr is not None else None,
+        zr_dbz_ceiling=dbz_ceiling,
         wet_fraction_thresholds=thresholds,
         saturated_rr_scale=args.saturated_rr_scale,
     )
@@ -809,6 +822,9 @@ def run(args: argparse.Namespace) -> int:
     cfg.add_row("Valid starts", f"✅  {len(valid_starts_gap):,} gap-free")
     cfg.add_row("Filters", f"🔍  max_nan={max_nan:,}   wet > {wet_threshold:g} {stat_units}")
     cfg.add_row("Data kind", f"💧  {data_kind}   statistics in {stat_units}")
+    if dbz_ceiling is not None:
+        ceiling_mmh = ReflectivityScaling().reflectivity_to_rainfall_rate(np.array([dbz_ceiling]))[0]
+        cfg.add_row("Ceiling", f"✂️  clipped at {dbz_ceiling:g} dBZ ({ceiling_mmh:.0f} mm/h)")
     if thresholds:
         cfg.add_row("Wet fraction", f"🌧️  at or above {', '.join(f'{x:g}' for x in thresholds)} mm/h")
     if rain_rate_columns.saturated_column is not None:
@@ -863,7 +879,7 @@ def run(args: argparse.Namespace) -> int:
             def _read_gpu_chunk(tp):
                 # Runs in the reader threads, so the mm/h conversion overlaps GPU compute.
                 s0, e0 = int(tp[0]), int(tp[1])
-                return (s0, e0), _read_chunk(data, s0 + t_start_idx, e0 + t_start_idx, scaling)
+                return (s0, e0), _read_chunk(data, s0 + t_start_idx, e0 + t_start_idx, scaling, dbz_ceiling)
 
             # Without huge-page advice: on superjuice the zarr_io thread otherwise
             # stalls for minutes compacting memory (see _numpy_hugepages_disabled).
@@ -898,6 +914,7 @@ def run(args: argparse.Namespace) -> int:
                 valid_start_mask=valid_start_mask,
                 scaling=scaling,
                 rain_rate_columns=rain_rate_columns,
+                dbz_ceiling=dbz_ceiling,
             )
             with progress:
                 task = progress.add_task("🔍 Scanning time chunks", total=len(t_starts))
